@@ -1,0 +1,694 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 zh1gr — PIXEL; https://github.com/zh1gr/pix
+// GPLv3 §7(b) attribution: see pixel/README.md and LICENSE.
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+#include <cstring>
+
+// PIXEL wire protocol v4 — stable since v0.6.4.7 (and earlier).
+// Firmware releases MUST keep sending and accepting this baseline.
+// Do not reuse phrase IDs, change byte offsets or bump this version.
+// New incompatible capabilities need a separate opt-in frame + v4 fallback.
+namespace Protocol {
+constexpr uint8_t version=4;
+constexpr uint8_t magic[4]={'P','X','L','D'};
+constexpr uint16_t company=0xFFFF;
+constexpr size_t packetSize=18, bleSize=28;
+enum Type : uint8_t { Heartbeat=0, Question=1, Answer=2, Ack=3 };
+constexpr uint16_t questionBase=81, questionCount=50;
+constexpr uint16_t answerBase=131, answersPerQuestion=3;
+constexpr uint16_t answerCount=questionCount*answersPerQuestion;
+constexpr bool isQuestion(uint16_t id){return id>=questionBase&&id<questionBase+questionCount;}
+constexpr bool isAnswer(uint16_t id){return id>=answerBase&&id<answerBase+answerCount;}
+constexpr uint16_t questionFor(uint16_t id){return isAnswer(id)?questionBase+(id-answerBase)/answersPerQuestion:0;}
+constexpr uint16_t answerFor(uint16_t id){return isQuestion(id)?answerBase+(id-questionBase)*answersPerQuestion:0;}
+
+// These are in-memory objects, NOT the wire layout. Encode explicitly.
+struct Packet {
+ uint8_t type=Heartbeat;
+ uint16_t dialog=0;
+ uint8_t target[6]{};
+ uint32_t id=0;
+};
+struct Frame {
+ uint8_t mac[6]{};
+ Packet packet{};
+ uint16_t seq=0;
+};
+constexpr bool valid(const Packet& p){
+ return (p.type==Heartbeat&&p.dialog==0)||(p.type==Question&&isQuestion(p.dialog))||
+        ((p.type==Answer||p.type==Ack)&&isAnswer(p.dialog));
+}
+inline void write16(uint8_t* p,uint16_t v){p[0]=uint8_t(v);p[1]=uint8_t(v>>8);}
+inline void write32(uint8_t* p,uint32_t v){for(unsigned i=0;i<4;++i)p[i]=uint8_t(v>>(8*i));}
+inline uint16_t read16(const uint8_t* p){return uint16_t(p[0])|(uint16_t(p[1])<<8);}
+inline uint32_t read32(const uint8_t* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
+
+// Legacy packet: magic[4], version, type, dialog LE16, target[6], transaction LE32.
+inline bool encodePacket(const Packet& p,uint8_t* out,size_t len){
+ if(!out||len!=packetSize||!valid(p))return false;
+ std::memcpy(out,magic,4);out[4]=version;out[5]=p.type;
+ write16(out+6,p.dialog);std::memcpy(out+8,p.target,6);write32(out+14,p.id);
+ return true;
+}
+inline bool decodePacket(const uint8_t* in,size_t len,Packet& p){
+ if(!in||len!=packetSize||std::memcmp(in,magic,4)||in[4]!=version)return false;
+ Packet decoded{};decoded.type=in[5];decoded.dialog=read16(in+6);
+ std::memcpy(decoded.target,in+8,6);decoded.id=read32(in+14);
+ if(!valid(decoded))return false;
+ p=decoded;return true;
+}
+// Legacy BLE manufacturer data: company LE16, sender MAC[6], packet[18], seq LE16.
+inline bool encodeBLE(const Frame& f,uint8_t* out,size_t len){
+ if(!out||len!=bleSize||!encodePacket(f.packet,out+8,packetSize))return false;
+ write16(out,company);std::memcpy(out+2,f.mac,6);write16(out+26,f.seq);return true;
+}
+inline bool decodeBLE(const uint8_t* in,size_t len,Frame& f){
+ if(!in||len!=bleSize||read16(in)!=company)return false;
+ Frame decoded{};
+ if(!decodePacket(in+8,packetSize,decoded.packet))return false;
+ std::memcpy(decoded.mac,in+2,6);decoded.seq=read16(in+26);f=decoded;return true;
+}
+}
+
+// Optional BLE group extension v1. Baseline Protocol::v4 above is frozen.
+// Old devices ignore this different magic. Never reuse a v4 type or ID.
+namespace GroupWire {
+constexpr uint8_t magic[4]={'P','X','L','G'};
+constexpr uint8_t version=1;
+constexpr size_t size=28;
+enum Type : uint8_t { Invite=1, Join=2, Start=3 };
+struct Frame {
+ uint8_t sender[6]{},leader[6]{};
+ uint8_t type=0,question=0,participants=0;
+ uint32_t session=0;
+ uint16_t remaining=0;
+};
+constexpr bool invitation(uint8_t q){
+ return q==81||q==84||q==95||q==111||q==112||q==115||q==118||q==125||q==126;
+}
+inline bool equal(const uint8_t* a,const uint8_t* b){return std::memcmp(a,b,6)==0;}
+inline bool valid(const Frame& f){
+ if(!invitation(f.question)||f.session==0)return false;
+ bool lead=equal(f.sender,f.leader);
+ if(f.type==Invite)return lead&&f.participants==0&&f.remaining==0;
+ if(f.type==Join)return !lead&&f.participants==0&&f.remaining==0;
+ if(f.type==Start)return lead&&f.participants>=2&&f.participants<=49&&f.remaining>0&&f.remaining<=5000;
+ return false;
+}
+// company[2], sender[6], magic[4], v1, type, question, participants,
+// leader[6], session LE32, time-to-start LE16. Exactly 28 bytes.
+inline bool encode(const Frame& f,uint8_t* out,size_t n){
+ if(!out||n!=size||!valid(f))return false;
+ Protocol::write16(out,Protocol::company);std::memcpy(out+2,f.sender,6);std::memcpy(out+8,magic,4);
+ out[12]=version;out[13]=f.type;out[14]=f.question;out[15]=f.participants;
+ std::memcpy(out+16,f.leader,6);Protocol::write32(out+22,f.session);Protocol::write16(out+26,f.remaining);
+ return true;
+}
+inline bool decode(const uint8_t* in,size_t n,Frame& f){
+ if(!in||n!=size||Protocol::read16(in)!=Protocol::company||std::memcmp(in+8,magic,4)||in[12]!=version)return false;
+ Frame d{};std::memcpy(d.sender,in+2,6);d.type=in[13];d.question=in[14];d.participants=in[15];
+ std::memcpy(d.leader,in+16,6);d.session=Protocol::read32(in+22);d.remaining=Protocol::read16(in+26);
+ if(!valid(d))return false;
+ f=d;return true;
+}
+}
+
+// Optional addressed group extension. Legacy PXLD v4 and PXLG v1 remain unchanged.
+// All BLE advertisements are physically broadcast; only the addressed peer responds.
+namespace GroupSeqWire {
+constexpr uint8_t magic[4]={'P','X','G','S'};
+constexpr uint8_t version=1;
+constexpr size_t size=28;
+enum Type : uint8_t { Prepare=1, Ready=2, Decline=3, Arm=4, Armed=5 };
+struct Frame {
+ uint8_t sender[6]{},target[6]{};
+ uint8_t type=0,question=0,participants=0;
+ uint32_t session=0;
+ uint16_t remaining=0; // 10 ms units until common start (only Arm)
+};
+inline bool equal(const uint8_t* a,const uint8_t* b){return std::memcmp(a,b,6)==0;}
+inline bool valid(const Frame& f){
+ if(!GroupWire::invitation(f.question)||!f.session||equal(f.sender,f.target))return false;
+ if(f.type==Arm)return f.participants>=2&&f.participants<=49&&f.remaining>0;
+ return f.type>=Prepare&&f.type<=Armed&&f.participants==0&&f.remaining==0;
+}
+inline bool encode(const Frame& f,uint8_t* out,size_t n){
+ if(!out||n!=size||!valid(f))return false;
+ Protocol::write16(out,Protocol::company);std::memcpy(out+2,f.sender,6);std::memcpy(out+8,magic,4);
+ out[12]=version;out[13]=f.type;out[14]=f.question;out[15]=f.participants;
+ std::memcpy(out+16,f.target,6);Protocol::write32(out+22,f.session);Protocol::write16(out+26,f.remaining);
+ return true;
+}
+inline bool decode(const uint8_t* in,size_t n,Frame& f){
+ if(!in||n!=size||Protocol::read16(in)!=Protocol::company||std::memcmp(in+8,magic,4)||in[12]!=version)return false;
+ Frame d{};std::memcpy(d.sender,in+2,6);d.type=in[13];d.question=in[14];d.participants=in[15];
+ std::memcpy(d.target,in+16,6);d.session=Protocol::read32(in+22);d.remaining=Protocol::read16(in+26);
+ if(!valid(d))return false;
+ f=d;return true;
+}
+}
+
+// Optional multi-hop transport, separate from the frozen direct protocols.
+// 28 bytes: company[2], logical origin[6], "PXM"[3], version/relay count,
+// type, sequence, payload LE16, destination[6], transaction LE32, countdown LE16.
+// The origin and destination never change at a relay. Only hop/countdown change.
+namespace MeshWire {
+constexpr uint8_t magic[3]={'P','X','M'},version=1,maxRelays=3;
+constexpr size_t size=28;
+enum Type:uint8_t { Presence=0,Question=1,Answer=2,Ack=3,Prepare=4,Ready=5,Decline=6,Arm=7,Armed=8 };
+struct Frame {
+ uint8_t origin[6]{},target[6]{},type=0,sequence=0,hops=0;
+ uint16_t value=0,remaining=0;uint32_t id=0;
+};
+inline bool equal(const uint8_t* a,const uint8_t* b){return std::memcmp(a,b,6)==0;}
+inline bool zero(const uint8_t* a){const uint8_t z[6]{};return equal(a,z);}
+inline bool group(const Frame& f){return f.type>=Prepare&&f.type<=Armed;}
+inline bool same(const Frame& a,const Frame& b){return a.id==b.id&&a.type==b.type&&a.sequence==b.sequence&&equal(a.origin,b.origin);}
+inline bool logical(const Frame& a,const Frame& b){return a.id==b.id&&a.type==b.type&&equal(a.origin,b.origin)&&equal(a.target,b.target);}
+inline bool toGroup(const Frame& f,GroupSeqWire::Frame& g){
+ if(!group(f))return false;
+ g={};std::memcpy(g.sender,f.origin,6);std::memcpy(g.target,f.target,6);g.type=f.type-3;g.question=uint8_t(f.value);g.participants=uint8_t(f.value>>8);g.session=f.id;g.remaining=f.remaining;
+ return GroupSeqWire::valid(g);
+}
+inline bool valid(const Frame& f){
+ if(f.hops>maxRelays||!f.id||zero(f.origin))return false;
+ if(f.type==Presence)return zero(f.target)&&!f.value&&!f.remaining;
+ if(zero(f.target)||equal(f.origin,f.target))return false;
+ if(f.type>=Question&&f.type<=Ack)return !f.remaining&&(f.type==Question?Protocol::isQuestion(f.value):Protocol::isAnswer(f.value));
+ GroupSeqWire::Frame g{};return toGroup(f,g);
+}
+inline bool encode(const Frame& f,uint8_t* b,size_t n){
+ if(!b||n!=size||!valid(f))return false;
+ Protocol::write16(b,Protocol::company);std::memcpy(b+2,f.origin,6);std::memcpy(b+8,magic,3);
+ b[11]=uint8_t((version<<4)|f.hops);b[12]=f.type;b[13]=f.sequence;Protocol::write16(b+14,f.value);
+ std::memcpy(b+16,f.target,6);Protocol::write32(b+22,f.id);Protocol::write16(b+26,f.remaining);return true;
+}
+inline bool decode(const uint8_t* b,size_t n,Frame& f){
+ if(!b||n!=size||Protocol::read16(b)!=Protocol::company||std::memcmp(b+8,magic,3)||(b[11]>>4)!=version)return false;
+ Frame d{};std::memcpy(d.origin,b+2,6);d.hops=b[11]&15;d.type=b[12];d.sequence=b[13];d.value=Protocol::read16(b+14);
+ std::memcpy(d.target,b+16,6);d.id=Protocol::read32(b+22);d.remaining=Protocol::read16(b+26);
+ if(!valid(d))return false;
+ f=d;return true;
+}
+inline Frame fromPacket(const Protocol::Frame& f,uint8_t seq){
+ Frame m{};std::memcpy(m.origin,f.mac,6);std::memcpy(m.target,f.packet.target,6);m.type=f.packet.type;m.value=f.packet.dialog;m.id=f.packet.id;m.sequence=seq;return m;
+}
+inline Frame fromGroup(const GroupSeqWire::Frame& f,uint8_t seq){
+ Frame m{};std::memcpy(m.origin,f.sender,6);std::memcpy(m.target,f.target,6);m.type=f.type+3;m.id=f.session;m.value=uint16_t(f.question)|(uint16_t(f.participants)<<8);m.remaining=f.remaining;m.sequence=seq;return m;
+}
+inline Protocol::Frame toPacket(const Frame& f){
+ Protocol::Frame p{};std::memcpy(p.mac,f.origin,6);std::memcpy(p.packet.target,f.target,6);p.packet.type=f.type;p.packet.dialog=f.value;p.packet.id=f.id;p.seq=f.sequence;return p;
+}
+}
+
+// Fixed-size, bounded, opportunistic store-and-forward. Not Bluetooth SIG Mesh.
+// Deduplicate the same origin/transaction/type/sequence; do not infer identity
+// from the physical transmitter. Redundant pending relays are suppressed when another is heard. Presence
+// has lower priority and is periodically refreshed by its actual origin.
+namespace Mesh {
+constexpr uint32_t cacheMs=90000,queueMs=6500,remoteTimeout=75000;
+constexpr uint32_t holdMs=1100,gapMs=250;
+class Router {
+ using F=MeshWire::Frame;
+ struct Seen{F f{};uint32_t at=0;bool used=false;};
+ struct Pending{F f{};uint32_t at=0,readyAt=0,receivedAt=0;bool own=false,used=false;};
+ Seen seen_[192]{};
+ Pending queue_[32]{};
+ uint8_t local_[6]{};unsigned insert_=0;
+ static bool due(uint32_t now,uint32_t at){return int32_t(now-at)>=0;}
+ unsigned delayFor(const F& f) const{
+  uint32_t hash=f.id^f.sequence;for(unsigned i=0;i<6;++i)hash=(hash*33u)^local_[i];
+  return 120+hash%530; // spread parallel relay transmissions
+ }
+ void expire(uint32_t now){for(auto& p:queue_)if(p.used&&now-p.at>=queueMs)p.used=false;}
+ int priority(const Pending& p,uint32_t now) const{
+  if(p.f.type==MeshWire::Presence)return now-p.at>3500?2:0;
+  return p.own?3:2;
+ }
+ bool enqueue(F f,uint32_t now,uint32_t receivedAt,bool own){
+  expire(now);
+  Pending* slot=nullptr;Pending* victim=nullptr;
+  for(auto& p:queue_){
+   if(p.used&&((MeshWire::logical(p.f,f))||(own&&p.own&&MeshWire::group(p.f)&&MeshWire::group(f)))){
+    // Retain the pending backoff / queue age, but use the latest countdown.
+    p.f=f;p.receivedAt=receivedAt;return true;
+   }
+   if(!p.used&&!slot)slot=&p;
+   if(p.used&&(!victim||priority(p,now)<priority(*victim,now)||(priority(p,now)==priority(*victim,now)&&now-p.at>now-victim->at)))victim=&p;
+  }
+  const int want=f.type==MeshWire::Presence?0:own?3:2;
+  if(!slot&&victim&&priority(*victim,now)<want)slot=victim;
+  if(!slot)return false;
+  *slot={f,now,now+(own?0:delayFor(f)),receivedAt,own,true};return true;
+ }
+public:
+ void begin(const uint8_t* mac){std::memcpy(local_,mac,6);}
+ void cancelOwnSocial(){for(auto& p:queue_)if(p.used&&p.own&&p.f.type!=MeshWire::Presence)p.used=false;}
+ void cancelSocial(){for(auto& p:queue_)if(p.used&&p.f.type!=MeshWire::Presence)p.used=false;}
+ bool submit(const F& f,uint32_t now){return MeshWire::valid(f)&&MeshWire::equal(f.origin,local_)&&f.hops==0&&enqueue(f,now,now,true);}
+ // Returns true once for each genuine origin sequence; caller may update
+ // reachability and deliver to its own application only if addressed to it.
+ bool receive(const F& f,uint32_t now,uint32_t receivedAt){
+  using namespace MeshWire;
+  if(!valid(f)||equal(f.origin,local_)||int32_t(now-receivedAt)>1500)return false;
+  for(const auto& s:seen_)if(s.used&&now-s.at<cacheMs&&same(s.f,f)){
+   // Another relay already repeated this sequence. Suppress our pending
+   // redundant copy; later origin retries rotate the backoff and can find another path.
+   for(auto& p:queue_)if(p.used&&!p.own&&same(p.f,f)&&f.hops>=p.f.hops)p.used=false;
+   return false;
+  }
+  auto& s=seen_[insert_++%192];s={f,now,true};
+  if(f.hops<maxRelays&&!equal(f.target,local_)){
+   F next=f;++next.hops;enqueue(next,now,receivedAt,false);
+  }
+  return true;
+ }
+ bool available(uint32_t now){expire(now);for(const auto& p:queue_)if(p.used&&due(now,p.readyAt))return true;return false;}
+ bool take(uint32_t now,F& out){
+  expire(now);
+  for(;;){
+   Pending* best=nullptr;
+   for(auto& p:queue_)if(p.used&&due(now,p.readyAt)&&(!best||priority(p,now)>priority(*best,now)||(priority(p,now)==priority(*best,now)&&now-p.at>now-best->at)))best=&p;
+   if(!best)return false;
+   out=best->f;best->used=false;
+   if(out.type==MeshWire::Arm){
+    // Discount actual local time spent queued, preserving sender's countdown.
+    const uint32_t elapsed=int32_t(now-best->receivedAt)>=0?now-best->receivedAt:0;
+    const uint32_t units=(elapsed+9)/10;
+    if(units>=out.remaining)continue;
+    out.remaining=uint16_t(out.remaining-units);
+   }
+   return true;
+  }
+ }
+};
+}
+
+// Local phone GATT contract, independent of the three frozen radio formats.
+// All fields use little endian. Commands are accepted only on an authenticated
+// connection; this codec itself has no access to radio or authorization state.
+namespace RemoteWire {
+constexpr uint8_t version=1;
+constexpr char service[]="a7e10000-7c9d-46c8-b330-6a85734b5000";
+constexpr char command[]="a7e10001-7c9d-46c8-b330-6a85734b5000";
+constexpr char receipt[]="a7e10002-7c9d-46c8-b330-6a85734b5000";
+constexpr char info[]="a7e10003-7c9d-46c8-b330-6a85734b5000";
+constexpr size_t maxText=96,maxGroupText=48,headerSize=9,maxSize=headerSize+maxText,receiptSize=12,infoSize=16;
+enum Op:uint8_t { Ping=1,Action=2,Mood=3,Text=4,RGB=5,Clear=6,CollectiveAction=7,CollectiveText=8 };
+enum Status:uint8_t { Ready=0,Queued=1,Applied=2,Expired=3,Invalid=4,Busy=5,Unsupported=6,Conflict=7,Stale=8,Unavailable=9 };
+struct Command{
+ uint32_t id=0;
+ uint8_t op=0,ttl=0,duration=0,length=0;
+ uint8_t payload[maxText]{};
+};
+struct Receipt {uint32_t id=0;uint8_t op=0,status=Ready,detail=0;};
+inline bool equal(const Command& a,const Command& b){
+ return a.id==b.id&&a.op==b.op&&a.ttl==b.ttl&&a.duration==b.duration&&a.length==b.length&&!std::memcmp(a.payload,b.payload,a.length);
+}
+// Reject malformed UTF-8, embedded control characters and surrogate codepoints.
+// OLED fonts cover Latin/Cyrillic/Kazakh; not every valid Unicode glyph exists.
+inline bool textValid(const uint8_t* b,size_t n){
+ if(!b||!n||n>maxText)return false;
+ for(size_t i=0;i<n;){
+  uint8_t a=b[i++];uint32_t cp=0;unsigned more=0;
+  if(a<0x80)cp=a;
+  else if(a>=0xC2&&a<=0xDF){cp=a&31;more=1;}
+  else if(a>=0xE0&&a<=0xEF){cp=a&15;more=2;}
+  else if(a>=0xF0&&a<=0xF4){cp=a&7;more=3;}
+  else return false;
+  if(i+more>n)return false;
+  for(unsigned j=0;j<more;++j){uint8_t c=b[i++];if((c&0xC0)!=0x80)return false;cp=(cp<<6)|(c&63);}
+  if((more==1&&cp<0x80)||(more==2&&cp<0x800)||(more==3&&cp<0x10000)||cp>0x10FFFF||(cp>=0xD800&&cp<=0xDFFF)||cp<0x20||(cp>=0x7F&&cp<=0x9F))return false;
+ }
+ return true;
+}
+inline bool valid(const Command& c){
+ if(!c.id||c.ttl<1||c.ttl>60||c.length>maxText)return false;
+ switch(c.op){
+ case Ping:case Clear:return c.length==0&&c.duration==0;
+ case Action:case CollectiveAction:return c.length==1&&c.payload[0]>=1&&c.payload[0]<=12&&c.duration==0;
+ case Mood:return c.length==1&&c.payload[0]<=11&&c.duration>=1&&c.duration<=30;
+ case CollectiveText:if(c.length>maxGroupText)return false;[[fallthrough]];
+ case Text:return (c.duration==0||(c.duration>=10&&c.duration<=60))&&textValid(c.payload,c.length);
+ case RGB:return c.length==3&&c.duration>=1&&c.duration<=5&&c.payload[0]<=32&&c.payload[1]<=32&&c.payload[2]<=32;
+ default:return false;
+ }
+}
+inline bool decode(const uint8_t* b,size_t n,Command& c){
+ if(!b||n<headerSize||n>maxSize||b[0]!=version||n!=headerSize+b[8])return false;
+ Command d{};d.op=b[1];d.id=Protocol::read32(b+2);d.ttl=b[6];d.duration=b[7];d.length=b[8];
+ std::memcpy(d.payload,b+headerSize,d.length);
+ if(!valid(d))return false;
+ c=d;return true;
+}
+inline bool encode(const Command& c,uint8_t* b,size_t n){
+ if(!b||!valid(c)||n!=headerSize+c.length)return false;
+ b[0]=version;b[1]=c.op;Protocol::write32(b+2,c.id);b[6]=c.ttl;b[7]=c.duration;b[8]=c.length;
+ std::memcpy(b+headerSize,c.payload,c.length);return true;
+}
+// Receipt: version, result, opcode, request LE32, detail, total peers, direct
+// peers, capability flags (bit0 RGB/bit1 mesh/bit2 group/bit3 remote), reserved.
+inline void encodeReceipt(const Receipt& r,uint8_t* b,uint8_t total,uint8_t direct,uint8_t caps){
+ b[0]=version;b[1]=r.status;b[2]=r.op;Protocol::write32(b+3,r.id);b[7]=r.detail;
+ b[8]=total;b[9]=direct;b[10]=caps;b[11]=0;
+}
+// All queue / idempotency operations run on the Arduino main loop, never from
+// a NimBLE callback. IDs increase within an authenticated connection; an old ID
+// outside the recovery cache is rejected instead of being executed again.
+class Queue {
+ struct Item{Command c{};uint32_t at=0;};
+ struct Record{Command c{};uint8_t status=Ready,detail=0;};
+ Item items_[6]{};
+ Record history_[24]{};
+ uint8_t front_=0,n_=0,pos_=0;
+ uint32_t high_=0;
+ Record* find(uint32_t id){for(auto& r:history_)if(r.c.id==id)return &r;return nullptr;}
+public:
+ void reset(){front_=n_=pos_=0;high_=0;for(auto& r:history_)r={};}
+ bool pending() const{return n_!=0;}
+ const Command* front() const{return n_?&items_[front_].c:nullptr;}
+ bool expired(uint32_t now) const{return n_&&int32_t(now-items_[front_].at)>=int32_t(items_[front_].c.ttl)*1000;}
+ Receipt offer(const Command& c,uint32_t now){
+  Receipt r{c.id,c.op,Invalid,0};
+  if(!valid(c))return r;
+  if(auto* known=find(c.id)){r.status=equal(known->c,c)?known->status:uint8_t(Conflict);r.detail=known->detail;return r;}
+  if(c.id<=high_){r.status=Stale;return r;}
+  if(n_>=6&&c.op!=Ping){r.status=Busy;return r;}
+  high_=c.id;r.status=c.op==Ping?Applied:Queued;
+  // Don't evict records for still-queued IDs (e.g. many Ping commands).
+  for(unsigned i=0;i<24;++i){
+   auto& old=history_[pos_++%24];
+   if(old.status!=Queued){old={c,r.status,0};break;}
+  }
+  if(c.op!=Ping){items_[(front_+n_)%6]={c,now};++n_;}
+  return r;
+ }
+ Receipt finish(uint8_t status,uint8_t detail=0){
+  if(!n_)return {};
+  auto c=items_[front_].c;front_=(front_+1)%6;--n_;
+  if(auto* record=find(c.id)){record->status=status;record->detail=detail;}
+  return {c.id,c.op,status,detail};
+ }
+ // A younger request may have a shorter TTL than the head. Report its
+ // expiry promptly even while an older request waits for the actor.
+ bool expireOne(uint32_t now,Receipt& out){
+  for(unsigned i=0;i<n_;++i){
+   const auto index=(front_+i)%6;
+   const auto item=items_[index];
+   if(int32_t(now-item.at)<int32_t(item.c.ttl)*1000)continue;
+   if(i==0){out=finish(Expired);return true;}
+   for(unsigned j=i;j+1<n_;++j)items_[(front_+j)%6]=items_[(front_+j+1)%6];
+   --n_;if(auto* record=find(item.c.id)){record->status=Expired;record->detail=0;}
+   out={item.c.id,item.c.op,Expired,0};return true;
+  }
+  return false;
+ }
+};
+}
+
+// Optional phone-initiated collective action extension. All deployed PXLD,
+// PXLG, PXGS and PXM layouts/versions above remain byte-for-byte unchanged.
+// Legacy nodes simply ignore PXEV. Only harmless numbered animations travel.
+namespace CollectiveWire {
+constexpr uint8_t magic[4]={'P','X','E','V'},version=1,maxRelays=3,waves=3;
+constexpr size_t size=28;
+constexpr uint32_t leadMs=20000,waveMs=3500,graceMs=1500,cacheMs=90000,repeatMs=1400,holdMs=650,gapMs=120;
+constexpr uint8_t attemptsPerWave=3; // same v1 wire/wave IDs, bounded re-advertisement
+struct Frame {
+ uint8_t origin[6]{},action=0,wave=0,hops=0;
+ uint32_t id=0;
+ uint16_t remaining=0; // countdown in units of 10 ms
+};
+inline bool valid(const Frame& f){
+ return f.id&&!MeshWire::zero(f.origin)&&f.action>=1&&f.action<=12&&
+  f.wave<waves&&f.hops<=maxRelays&&f.remaining>0&&f.remaining<=leadMs/10;
+}
+// SipHash-2-4 MAC for the fixed-size packet, low 48 bits serialized LE.
+// This fleet key protects against casual foreign advertising; it is not
+// hardware-secured and must remain the same on all cooperating firmware.
+inline uint64_t read64(const uint8_t* b){
+ uint64_t v=0;for(unsigned i=0;i<8;++i)v|=uint64_t(b[i])<<(8*i);return v;
+}
+inline uint64_t rotate(uint64_t v,unsigned n){return (v<<n)|(v>>(64-n));}
+inline uint64_t sipHash(const uint8_t* b,size_t n,const uint8_t* key){
+ const uint64_t k0=read64(key),k1=read64(key+8);
+ uint64_t a=0x736f6d6570736575ULL^k0,c=0x6c7967656e657261ULL^k0,
+          d=0x7465646279746573ULL^k1,z=0x646f72616e646f6dULL^k1;
+ auto round=[&](){
+  a+=z;z=rotate(z,13);z^=a;a=rotate(a,32);
+  c+=d;d=rotate(d,16);d^=c;
+  a+=d;d=rotate(d,21);d^=a;
+  c+=z;z=rotate(z,17);z^=c;c=rotate(c,32);
+ };
+ size_t i=0;
+ for(;i+8<=n;i+=8){const uint64_t m=read64(b+i);d^=m;round();round();a^=m;}
+ uint64_t tail=uint64_t(n&255)<<56;
+ for(unsigned j=0;i+j<n;++j)tail|=uint64_t(b[i+j])<<(8*j);
+ d^=tail;round();round();a^=tail;c^=0xff;
+ round();round();round();round();return a^z^c^d;
+}
+inline bool encode(const Frame& f,uint8_t* b,size_t n,const uint8_t* key){
+ if(!b||!key||n!=size||!valid(f))return false;
+ std::memset(b,0,n);Protocol::write16(b,Protocol::company);
+ std::memcpy(b+2,f.origin,6);std::memcpy(b+8,magic,4);
+ b[12]=version;b[13]=f.action;b[14]=f.wave;b[15]=f.hops;
+ Protocol::write32(b+16,f.id);Protocol::write16(b+20,f.remaining);
+ const auto tag=sipHash(b,22,key);for(unsigned i=0;i<6;++i)b[22+i]=uint8_t(tag>>(8*i));return true;
+}
+inline bool decode(const uint8_t* b,size_t n,Frame& f,const uint8_t* key){
+ if(!b||!key||n!=size||Protocol::read16(b)!=Protocol::company||std::memcmp(b+8,magic,4)||b[12]!=version)return false;
+ const auto tag=sipHash(b,22,key);uint8_t difference=0;
+ for(unsigned i=0;i<6;++i)difference|=uint8_t(b[22+i]^uint8_t(tag>>(8*i)));
+ if(difference)return false;
+ Frame d{};std::memcpy(d.origin,b+2,6);d.action=b[13];d.wave=b[14];d.hops=b[15];
+ d.id=Protocol::read32(b+16);d.remaining=Protocol::read16(b+20);
+ if(!valid(d))return false;
+ f=d;return true;
+}
+}
+
+// One in-flight collective event per node. The wave is a repeated broadcast,
+// NOT a separate action. A bounded random backoff avoids having every node
+// relay at once; relays keep the original ID and compensate elapsed countdown.
+// A legacy node is not a PXEV relay. Shared fleet MAC; no delivery ACK or persistent replay protection.
+namespace Collective {
+class Session {
+ using F=CollectiveWire::Frame;
+ uint8_t local_[6]{};
+ struct Recent {uint8_t origin[6]{};uint32_t id=0,at=0;};
+ Recent recent_[32]{};unsigned pos_=0;
+ F event_{};
+ uint32_t startAt_=0,dueAt_[CollectiveWire::waves]{};
+ uint8_t hop_[CollectiveWire::waves]{},attempts_[CollectiveWire::waves]{},pending_=0,forwarded_=0;
+ bool active_=false;
+ static bool due(uint32_t now,uint32_t at){return int32_t(now-at)>=0;}
+ bool same(const F& f) const{return event_.id==f.id&&MeshWire::equal(event_.origin,f.origin);}
+ bool seen(const F& f,uint32_t now) const{
+  for(const auto& r:recent_)if(r.id==f.id&&MeshWire::equal(r.origin,f.origin)&&now-r.at<CollectiveWire::cacheMs)return true;
+  return false;
+ }
+ uint32_t backoff(const F& f) const{
+  uint32_t h=f.id^uint32_t(f.wave+1)*0x9e3779b9u;
+  for(auto b:local_)h=(h^b)*16777619u;
+  return 100+h%500;
+ }
+ void adopt(const F& f,uint32_t start){
+  event_=f;startAt_=start;pending_=forwarded_=0;std::memset(attempts_,0,sizeof(attempts_));active_=true;
+ }
+ void retire(uint32_t now){
+  auto& r=recent_[pos_++%32];std::memcpy(r.origin,event_.origin,6);r.id=event_.id;r.at=now;
+  active_=false;pending_=0;
+ }
+public:
+ void begin(const uint8_t* mac){std::memcpy(local_,mac,6);}
+ bool busy() const{return active_;}
+ bool hasPending(uint32_t now) const{return active_&&!due(now,startAt_)&&pending_;}
+ void cancel(uint32_t now){if(active_)retire(now);}
+ void ignore(const F& f,uint32_t now){
+  if(seen(f,now)||(active_&&same(f)))return;
+  auto& r=recent_[pos_++%32];std::memcpy(r.origin,f.origin,6);r.id=f.id;r.at=now;
+ }
+ const F& event() const{return event_;}
+ uint32_t startAt() const{return startAt_;}
+ bool start(uint8_t action,uint32_t id,uint32_t now){
+  F f{};std::memcpy(f.origin,local_,6);f.id=id;f.action=action;f.remaining=CollectiveWire::leadMs/10;
+  if(active_||!CollectiveWire::valid(f)||seen(f,now))return false;
+  adopt(f,now+CollectiveWire::leadMs);
+  for(unsigned i=0;i<CollectiveWire::waves;++i){hop_[i]=0;dueAt_[i]=now+i*CollectiveWire::waveMs;pending_|=uint8_t(1u<<i);}
+  return true;
+ }
+ bool receive(const F& f,uint32_t now,uint32_t receivedAt){
+  if(!CollectiveWire::valid(f)||MeshWire::equal(f.origin,local_)||seen(f,now)||int32_t(now-receivedAt)>1500)return false;
+  const uint32_t estimate=receivedAt+uint32_t(f.remaining)*10;
+  if(due(now,estimate))return false;
+  if(active_){
+   if(due(now,startAt_))return false;
+   if(!same(f)){
+    // Deterministic arbitration for overlapping PHONE events, independent of
+    // arrival order. Never interrupt an underway collective with a new one.
+    int cmp=std::memcmp(f.origin,event_.origin,6);
+    if(cmp>0||(cmp==0&&f.id>=event_.id))return false;
+    retire(now);adopt(f,estimate);
+   }else{
+    if(event_.action!=f.action)return false;
+    if(int32_t(estimate-startAt_)<0)startAt_=estimate;
+   }
+  }else adopt(f,estimate);
+  if(f.hops<CollectiveWire::maxRelays){
+   const uint8_t bit=uint8_t(1u<<f.wave);
+   if(!(forwarded_&bit)&&!(pending_&bit)){
+    pending_|=bit;hop_[f.wave]=f.hops+1;dueAt_[f.wave]=now+backoff(f);
+   }else if((pending_&bit)&&f.hops+1<hop_[f.wave])hop_[f.wave]=f.hops+1;
+  }
+  return true;
+ }
+ bool available(uint32_t now) const{
+  if(!active_||due(now,startAt_))return false;
+  for(unsigned i=0;i<CollectiveWire::waves;++i)if((pending_&(1u<<i))&&due(now,dueAt_[i]))return true;
+  return false;
+ }
+ bool take(uint32_t now,F& f){
+  if(!available(now))return false;
+  unsigned selected=CollectiveWire::waves;
+  for(unsigned i=0;i<CollectiveWire::waves;++i)if((pending_&(1u<<i))&&due(now,dueAt_[i])&&
+     (selected==CollectiveWire::waves||int32_t(dueAt_[i]-dueAt_[selected])<0))selected=i;
+  if(selected==CollectiveWire::waves)return false;
+  const auto bit=uint8_t(1u<<selected);forwarded_|=bit;
+  // Re-send the same logical wave with a fresh countdown; receivers
+  // still deduplicate by origin + event ID + wave, including v0.6.5.5.
+  if(++attempts_[selected]>=CollectiveWire::attemptsPerWave)pending_&=uint8_t(~bit);
+  else dueAt_[selected]=now+CollectiveWire::repeatMs;
+  f=event_;f.wave=uint8_t(selected);f.hops=hop_[selected];f.remaining=uint16_t((startAt_-now+9)/10);
+  return true;
+ }
+ bool expire(uint32_t now){
+  if(active_&&due(now,startAt_+CollectiveWire::graceMs)){retire(now);return true;}return false;
+ }
+ bool launch(uint32_t now,bool idle,F& out){
+  if(expire(now)||!active_||!idle||!due(now,startAt_))return false;
+  out=event_;retire(now);return true;
+ }
+};
+}
+
+// Independent T1 advertising format. Existing PXEV/PXLD/PXGS/PXM bytes unchanged.
+// 48-byte UTF-8 text plus duration; arbitrary byte boundaries, validation only
+// after complete assembly. Each authenticated fragment retains origin and ID.
+namespace GroupTextWire {
+constexpr size_t size=28,chunk=4,capacity=RemoteWire::maxGroupText+1,maxFragments=(capacity+chunk-1)/chunk;
+constexpr uint32_t leadMs=45000,holdMs=500,gapMs=100; // leadMs is the legacy wire ceiling
+// Short messages use the same 20s window as actions. Large messages need
+// additional slots for their fragments and two passes; older nodes understand
+// the transmitted remaining countdown without a protocol/version change.
+constexpr unsigned attemptsFor(unsigned fragments){return fragments<=8?3:2;}
+constexpr uint32_t plannedLeadMs(unsigned length){
+ const unsigned fragments=(length+1+chunk-1)/chunk;
+ return 20000+(fragments>8?(fragments-8)*1000:0);
+}
+struct Frame {
+ uint8_t origin[6]{},index=0,count=0,hops=0,tail=0,data[chunk]{};
+ uint32_t id=0;uint16_t remaining=0;
+};
+inline bool valid(const Frame& f){
+ if(!f.id||MeshWire::zero(f.origin)||!f.count||f.count>maxFragments||f.index>=f.count||f.hops>CollectiveWire::maxRelays||
+    !f.tail||f.tail>chunk||!f.remaining||f.remaining>leadMs/10)return false;
+ const size_t length=(f.count-1)*chunk+f.tail;
+ if(length<2||length>capacity)return false;
+ if(f.index==f.count-1)for(unsigned i=f.tail;i<chunk;++i)if(f.data[i])return false;
+ return true;
+}
+inline bool encode(const Frame& f,uint8_t* b,size_t n,const uint8_t* key){
+ if(!b||!key||n!=size||!valid(f))return false;
+ Protocol::write16(b,Protocol::company);std::memcpy(b+2,f.origin,6);b[8]='T';b[9]='1';
+ Protocol::write32(b+10,f.id);Protocol::write16(b+14,f.remaining);
+ b[16]=uint8_t((f.index<<4)|(f.count-1));b[17]=uint8_t(f.hops|((f.tail-1)<<2));
+ std::memcpy(b+18,f.data,chunk);const auto tag=CollectiveWire::sipHash(b,22,key);
+ for(unsigned i=0;i<6;++i)b[22+i]=uint8_t(tag>>(8*i));return true;
+}
+inline bool decode(const uint8_t* b,size_t n,Frame& f,const uint8_t* key){
+ if(!b||!key||n!=size||Protocol::read16(b)!=Protocol::company||b[8]!='T'||b[9]!='1'||(b[17]&0xf0))return false;
+ const auto tag=CollectiveWire::sipHash(b,22,key);uint8_t difference=0;
+ for(unsigned i=0;i<6;++i)difference|=uint8_t(b[22+i]^uint8_t(tag>>(8*i)));
+ if(difference)return false;
+ Frame d{};std::memcpy(d.origin,b+2,6);d.id=Protocol::read32(b+10);d.remaining=Protocol::read16(b+14);
+ d.index=b[16]>>4;d.count=(b[16]&15)+1;d.hops=b[17]&3;d.tail=((b[17]>>2)&3)+1;std::memcpy(d.data,b+18,chunk);
+ if(!valid(d))return false;f=d;return true;
+}
+}
+namespace GroupText {
+class Session {
+ using F=GroupTextWire::Frame;
+ static constexpr unsigned N=GroupTextWire::maxFragments,C=GroupTextWire::chunk;
+ uint8_t local_[6]{},bytes_[N*C]{},hops_[N]{},attempts_[N]{};
+ uint32_t dueAt_[N]{},at_=0;
+ uint16_t received_=0,pending_=0;
+ F event_{};bool active_=false;
+ struct Recent {uint8_t origin[6]{};uint32_t id=0,at=0;};
+ Recent recent_[32]{};unsigned pos_=0;
+ static bool due(uint32_t now,uint32_t at){return int32_t(now-at)>=0;}
+ bool same(const F& f)const{return f.id==event_.id&&MeshWire::equal(f.origin,event_.origin);}
+ bool seen(const F& f,uint32_t now)const{for(const auto& r:recent_)if(r.id==f.id&&MeshWire::equal(r.origin,f.origin)&&now-r.at<CollectiveWire::cacheMs)return true;return false;}
+ void adopt(const F& f,uint32_t at){event_=f;at_=at;received_=pending_=0;std::memset(attempts_,0,sizeof(attempts_));std::memset(bytes_,0,sizeof(bytes_));active_=true;}
+ void retire(uint32_t now){auto& r=recent_[pos_++%32];std::memcpy(r.origin,event_.origin,6);r.id=event_.id;r.at=now;active_=false;pending_=0;}
+public:
+ void begin(const uint8_t* mac){std::memcpy(local_,mac,6);}
+ bool busy()const{return active_;}
+ bool hasPending(uint32_t now)const{return active_&&!due(now,at_)&&pending_;}
+ const F& event()const{return event_;}
+ uint32_t startAt()const{return at_;}
+ bool complete()const{return active_&&received_==uint16_t((1u<<event_.count)-1);}
+ void cancel(uint32_t now){if(active_)retire(now);}
+ void ignore(const F& f,uint32_t now){
+  if(seen(f,now)||(active_&&same(f)))return;
+  auto& r=recent_[pos_++%32];std::memcpy(r.origin,f.origin,6);r.id=f.id;r.at=now;
+ }
+ bool start(const RemoteWire::Command& c,uint32_t id,uint32_t now){
+  if(active_||c.op!=RemoteWire::CollectiveText||!RemoteWire::valid(c))return false;
+  F f{};std::memcpy(f.origin,local_,6);f.id=id;f.remaining=GroupTextWire::plannedLeadMs(c.length)/10;
+  const unsigned len=c.length+1;f.count=(len+C-1)/C;f.tail=(len-1)%C+1;
+  if(!GroupTextWire::valid(f)||seen(f,now))return false;
+  adopt(f,now+GroupTextWire::plannedLeadMs(c.length));bytes_[0]=c.duration;std::memcpy(bytes_+1,c.payload,c.length);
+  for(unsigned i=0;i<f.count;++i){received_|=uint16_t(1u<<i);pending_|=uint16_t(1u<<i);hops_[i]=0;dueAt_[i]=now;}
+  return true;
+ }
+ bool receive(const F& f,uint32_t now,uint32_t rx){
+  if(!GroupTextWire::valid(f)||MeshWire::equal(f.origin,local_)||seen(f,now)||int32_t(now-rx)>1500)return false;
+  const uint32_t estimate=rx+uint32_t(f.remaining)*10;if(due(now,estimate))return false;
+  if(active_){
+   if(due(now,at_))return false;
+   if(!same(f)){const int cmp=std::memcmp(f.origin,event_.origin,6);if(cmp>0||(cmp==0&&f.id>=event_.id))return false;retire(now);adopt(f,estimate);}
+   else if(f.count!=event_.count||f.tail!=event_.tail)return false;
+  }else adopt(f,estimate);
+  const uint16_t bit=uint16_t(1u<<f.index);
+  if(received_&bit){if(std::memcmp(bytes_+f.index*C,f.data,C))return false;}
+  else {std::memcpy(bytes_+f.index*C,f.data,C);received_|=bit;}
+  if(int32_t(estimate-at_)<0)at_=estimate;
+  if(f.hops<CollectiveWire::maxRelays){
+   if(!(pending_&bit)&&attempts_[f.index]==0){
+    uint32_t h=f.id^(f.index+1u)*0x9e3779b9u;for(auto b:local_)h=(h^b)*16777619u;
+    pending_|=bit;hops_[f.index]=f.hops+1;dueAt_[f.index]=now+100+h%500;
+   }else if((pending_&bit)&&f.hops+1<hops_[f.index])hops_[f.index]=f.hops+1;
+  }
+  return true;
+ }
+ bool take(uint32_t now,F& f){
+  if(!active_||due(now,at_))return false;
+  unsigned i=N;
+  for(unsigned j=0;j<event_.count;++j)if((pending_&(1u<<j))&&due(now,dueAt_[j])&&
+    (i==N||attempts_[j]<attempts_[i]||(attempts_[j]==attempts_[i]&&int32_t(dueAt_[j]-dueAt_[i])<0)))i=j;
+  if(i==N)return false;
+  f=event_;f.index=i;f.hops=hops_[i];f.remaining=uint16_t((at_-now+9)/10);std::memcpy(f.data,bytes_+i*C,C);
+  if(++attempts_[i]>=GroupTextWire::attemptsFor(event_.count))pending_&=uint16_t(~(1u<<i));else dueAt_[i]=now+1200;
+  return true;
+ }
+ bool expire(uint32_t now){if(active_&&due(now,at_+CollectiveWire::graceMs)){retire(now);return true;}return false;}
+ bool launch(uint32_t now,bool idle,RemoteWire::Command& c){
+  if(expire(now)||!active_||!due(now,at_)||!idle||!complete())return false;
+  RemoteWire::Command out{};out.op=RemoteWire::CollectiveText;out.id=event_.id;out.ttl=60;out.duration=bytes_[0];out.length=(event_.count-1)*C+event_.tail-1;
+  std::memcpy(out.payload,bytes_+1,out.length);retire(now);
+  if(!RemoteWire::valid(out))return false;out.op=RemoteWire::Text;c=out;return true;
+ }
+};
+}
