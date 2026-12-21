@@ -8,9 +8,11 @@
 #include <sdkconfig.h>
 #include <esp_wifi.h>
 #include <esp32-hal-rgb-led.h>
+#include <Preferences.h>
+#include "protocol.h"
 
 // Personal settings: see Profile::name, language, appMode below.
-namespace Firmware { constexpr char version[]="0.6.6.0"; constexpr uint8_t major=0,minor=6,patch=6,build=0; }
+namespace Firmware { constexpr char version[]="0.6.7.0"; constexpr uint8_t major=0,minor=6,patch=7,build=0; }
 // 0 = monochrome (C3 production); 1 = older yellow/blue OLED.
 #ifndef PIXEL_PANEL_YELLOW_BLUE
 #define PIXEL_PANEL_YELLOW_BLUE 0
@@ -25,7 +27,8 @@ struct Personality { uint8_t energy,happiness,curiosity,laziness,sarcasm,calmnes
 enum class AppMode : uint8_t { Companion, Focus, Hydration, Stretch, Motivation, Uptime };
 enum class Language : uint8_t { English, Russian, Spanish, Kazakh };
 namespace Profile {
-constexpr Language language = Language::English;
+constexpr Language defaultLanguage = Language::English;
+inline Language language=defaultLanguage;
 constexpr AppMode appMode = AppMode::Focus;
 constexpr bool contextualActions = true; // action engine master switch
 constexpr bool autonomousActions = true; // independently of local phrases and dialogues
@@ -45,7 +48,7 @@ constexpr uint32_t reminderDuration = 15000;
 constexpr uint32_t intervalOverride = 0; // milliseconds; 0 = default
 constexpr char name[]=""; // UTF-8; empty = automatic MAC name
 constexpr unsigned nameLength(const char* s){unsigned n=0;for(;*s;++s)if((static_cast<unsigned char>(*s)&0xC0)!=0x80)++n;return n;}
-static_assert(nameLength(name)<=32,"Name exceeds 32 Unicode characters");
+static_assert(nameLength(name)<=32&&sizeof(name)-1<=RemoteWire::ProfileWire::maxName,"Name exceeds 32 Unicode characters / 64 bytes");
 constexpr Personality cheerful={70,95,65,15,5,50};
 constexpr Personality lazy={15,60,20,95,20,80};
 constexpr Personality serious={45,15,30,20,10,90};
@@ -70,14 +73,58 @@ inline Personality traitsFor(const uint8_t* mac){
  auto trait=[&state]()->uint8_t{return 10+nextTrait(state)%81;};
  return {trait(),trait(),trait(),trait(),trait(),trait()};
 }
+// Separate NVS namespace/key: no change to pixel-social/memory.
+using Settings=RemoteWire::ProfileWire::Settings;
+namespace Wire=RemoteWire::ProfileWire;
+inline Settings settings{};
+inline Personality automaticPersonality=cheerful;
+inline Preferences profilePrefs;
+inline bool profileReady=false;
+inline void fillTraits(Settings& value,const Personality& p){
+ value.traits[0]=p.energy;value.traits[1]=p.happiness;value.traits[2]=p.curiosity;
+ value.traits[3]=p.laziness;value.traits[4]=p.sarcasm;value.traits[5]=p.calmness;
+}
+inline Settings defaults(){
+ Settings value{};value.language=uint8_t(defaultLanguage);fillTraits(value,automaticPersonality);
+ value.nameLength=sizeof(name)-1;memcpy(value.name,name,sizeof(name));
+ if(!Wire::valid(value)){value.nameLength=0;value.name[0]=0;}
+ return value;
+}
+inline void activate(Settings value){
+ if(value.autoTraits)fillTraits(value,automaticPersonality);
+ settings=value;language=static_cast<Language>(value.language);
+ personality={value.traits[0],value.traits[1],value.traits[2],value.traits[3],value.traits[4],value.traits[5]};
+}
+inline bool save(Settings value){
+ if(!Wire::valid(value)||!profileReady)return false;
+ if(value.autoTraits)fillTraits(value,automaticPersonality);
+ uint8_t bytes[Wire::maxSize]{},previous[Wire::maxSize]{};
+ const size_t n=Wire::encode(value,bytes,sizeof(bytes));
+ const size_t stored=profilePrefs.getBytesLength("settings");
+ const size_t old=stored&&stored<=sizeof(previous)?profilePrefs.getBytes("settings",previous,stored):0;
+ if(!n)return false;
+ if(n!=old||memcmp(bytes,previous,n)){
+  if(profilePrefs.putBytes("settings",bytes,n)!=n){Serial.println("[PROFILE] save failed");return false;}
+ }
+ activate(value);Serial.println("[PROFILE] applied");return true;
+}
 inline bool begin(){
  uint8_t mac[6]{};
- if(esp_read_mac(mac, ESP_MAC_WIFI_STA)!=ESP_OK) return false;
- personalitySeed=seedFor(mac);
- personality=traitsFor(mac);
+ bool macOk=esp_read_mac(mac,ESP_MAC_WIFI_STA)==ESP_OK;
+ if(macOk){personalitySeed=seedFor(mac);automaticPersonality=traitsFor(mac);}
+ activate(defaults());
+ profileReady=profilePrefs.begin("pixel-profile",false);
+ const char* state=profileReady?"defaults":"unavailable";
+ if(profileReady){
+  const size_t n=profilePrefs.getBytesLength("settings");
+  uint8_t bytes[Wire::maxSize]{};Settings value{};
+  if(n&&n<=sizeof(bytes)&&profilePrefs.getBytes("settings",bytes,n)==n&&Wire::decode(bytes,n,value)){activate(value);state="restored";}
+  else if(n)state="invalid; defaults";
+ }
+ Serial.printf("[PROFILE] %s language=%u auto=%u mood=%u\n",state,settings.language,settings.autoTraits,settings.mood);
  Serial.printf("Personality seed: %08lX\n",(unsigned long)personalitySeed);
  Serial.printf("Energy=%u Happiness=%u Curiosity=%u Laziness=%u Sarcasm=%u Calmness=%u\n",personality.energy,personality.happiness,personality.curiosity,personality.laziness,personality.sarcasm,personality.calmness);
- return true;
+ return macOk;
 }
 constexpr const char* phrases[]={"Hello!","Coffee time?","You got this!","Take a break","All systems OK"};
 constexpr const char* ironic[]={"Oh, again?","Works on my PC","Not my bug","Try turning it off","Definitely fine"};

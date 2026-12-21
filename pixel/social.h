@@ -221,6 +221,7 @@ class Social {
  static inline NimBLECharacteristic* remoteReceipt=nullptr;
  NimBLEServer* remoteServer=nullptr;
  NimBLECharacteristic* remoteInfo=nullptr;
+ NimBLECharacteristic* remoteProfile=nullptr;
  RemoteWire::Queue remoteQueue;
  uint32_t handledEpoch=0,nextRemoteAt=0,remoteUntil=0,infoAt=0;
  bool remoteAvailable=false,remoteOnAir=false;
@@ -291,15 +292,21 @@ class Social {
   if(!remoteInfo)return;
   const uint8_t caps=remoteCaps(),total=uint8_t(count()),direct=uint8_t(directCount());
   remoteSnapshot.store(uint32_t(total)|(uint32_t(direct)<<8)|(uint32_t(caps)<<16));
-  uint8_t bytes[RemoteWire::extendedInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
+  uint8_t bytes[RemoteWire::profileInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
   memcpy(bytes+5,own,6);bytes[11]=total;bytes[12]=direct;bytes[13]=caps;bytes[14]=uint8_t(Profile::language);
   bytes[15]=uint8_t(Power::thermal);
   if(confirmedInbox){
    const auto r=confirmed.report(millis());
    bytes[16]=1;bytes[17]=r.phase;bytes[18]=r.expected;bytes[19]=r.ready;bytes[20]=r.acked;
    Protocol::write16(bytes+21,r.seconds);Protocol::write32(bytes+23,r.request);
-   remoteInfo->setValue(bytes,sizeof(bytes));
-  }else remoteInfo->setValue(bytes,RemoteWire::infoSize);
+  }
+  if(remoteProfile){bytes[27]=1;remoteInfo->setValue(bytes,sizeof(bytes));}
+  else remoteInfo->setValue(bytes,confirmedInbox?RemoteWire::extendedInfoSize:RemoteWire::infoSize);
+ }
+ void refreshRemoteProfile(){
+  if(!remoteProfile)return;
+  uint8_t bytes[RemoteWire::ProfileWire::maxSize]{};const size_t n=RemoteWire::ProfileWire::encode(Profile::settings,bytes,sizeof(bytes));
+  if(n)remoteProfile->setValue(bytes,n);
  }
  bool beginRemote(){
   if(!Profile::remoteControl)return false;
@@ -315,13 +322,15 @@ class Social {
   auto* service=remoteServer->createService(RemoteWire::service);if(!service)return false;
   auto* cmd=service->createCharacteristic(RemoteWire::command,NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_ENC|NIMBLE_PROPERTY::WRITE_AUTHEN,RemoteWire::maxSize);
   remoteReceipt=service->createCharacteristic(RemoteWire::receipt,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN|NIMBLE_PROPERTY::NOTIFY,RemoteWire::receiptSize);
-  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::extendedInfoSize);
+  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::profileInfoSize);
+  remoteProfile=service->createCharacteristic(RemoteWire::profile,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::ProfileWire::maxSize);
   if(!cmd||!remoteReceipt||!remoteInfo)return false;
   cmd->setCallbacks(&remoteCharacteristicCallbacks);
   remoteReceipt->setCallbacks(&remoteCharacteristicCallbacks);
   remoteInfo->setCallbacks(&remoteCharacteristicCallbacks);
+  if(remoteProfile)remoteProfile->setCallbacks(&remoteCharacteristicCallbacks);
   if(!remoteServer->start())return false; // NimBLE-Arduino 2.4+
-  remoteAvailable=true;refreshRemoteInfo();
+  remoteAvailable=true;refreshRemoteInfo();refreshRemoteProfile();
   uint8_t initial[RemoteWire::receiptSize];RemoteWire::encodeReceipt({},initial,0,0,remoteCaps());remoteReceipt->setValue(initial,sizeof(initial));
   nextRemoteAt=millis()+random(1800,4501);
   Serial.printf("[REMOTE] GATT ready name=%s (PIN on OLED only)\n",remoteName);
@@ -848,7 +857,7 @@ public:
  uint8_t groupCount() const{return group.participants();}
  const char* groupTitle() const{return group.busy()?Catalog::text(group.question()):nullptr;}
  Action::Intent takeGroupActivity(){auto value=groupActivity;groupActivity={};return value;}
- const char* name() const{return Profile::name[0]?Profile::name:identity;}
+ const char* name() const{return Profile::settings.nameLength?Profile::settings.name:identity;}
  const char* message(uint32_t now) const{return noticeActive(now)?notice:(waiting?waitingText():nullptr);}
  uint16_t messagePhrase(uint32_t now) const{return noticeActive(now)?noticePhrase:0;}
  uint32_t messageToken() const{return noticeToken;}
@@ -887,6 +896,11 @@ public:
   }
 #endif
   (void)out;(void)n;return false;
+ }
+ void profileChanged(){
+#if PIXEL_USE_BLE
+  refreshRemoteProfile();refreshRemoteInfo();
+#endif
  }
  void finishRemoteCommand(uint8_t status,uint8_t detail=0){
 #if PIXEL_USE_BLE

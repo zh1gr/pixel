@@ -63,11 +63,13 @@ struct Behavior {
  void begin(uint32_t now){using namespace Profile;nextMood=now+moodInterval();nextPhrase=now+random(20000,40001);if(actionPreview)nextPhrase=now+1000;long base=scale(240000,25000,personality.laziness);nextSleep=now+random(base,base*2+1);}
  void preemptForCollective(uint32_t now){
   if(phrase){phrase=nullptr;phraseId=0;nextPhrase=now+20000;}
-  if(mood==Mood::Sleep){mood=Mood::Normal;begin(now);}
+  if(mood==Mood::Sleep){mood=baselineMood();begin(now);}
  }
- Mood chooseMood(){using namespace Profile;const auto &p=personality;const Mood moods[]={Mood::Normal,Mood::Happy,Mood::Angry,Mood::Sad,Mood::Surprised,Mood::Confused,Mood::Wink,Mood::Excited,Mood::Bored,Mood::Skeptical,Mood::Scared};int weights[]={60+p.calmness,50+p.happiness,4+p.sarcasm/6,4+(100-p.happiness)/8,15+p.curiosity/2,8+p.curiosity/4,15+p.happiness/3,20+p.energy/2,5+p.laziness/5,5+p.sarcasm/5,3+(100-p.calmness)/10};int total=0;for(int w:weights)total+=w;long r=random(total);for(unsigned i=0;i<sizeof(moods)/sizeof(moods[0]);i++){if(r<weights[i])return moods[i];r-=weights[i];}return Mood::Normal;}
+ Mood chooseMood(){using namespace Profile;if(settings.mood!=RemoteWire::ProfileWire::automaticMood)return static_cast<Mood>(settings.mood);const auto &p=personality;const Mood moods[]={Mood::Normal,Mood::Happy,Mood::Angry,Mood::Sad,Mood::Surprised,Mood::Confused,Mood::Wink,Mood::Excited,Mood::Bored,Mood::Skeptical,Mood::Scared};int weights[]={60+p.calmness,50+p.happiness,4+p.sarcasm/6,4+(100-p.happiness)/8,15+p.curiosity/2,8+p.curiosity/4,15+p.happiness/3,20+p.energy/2,5+p.laziness/5,5+p.sarcasm/5,3+(100-p.calmness)/10};int total=0;for(int w:weights)total+=w;long r=random(total);for(unsigned i=0;i<sizeof(moods)/sizeof(moods[0]);i++){if(r<weights[i])return moods[i];r-=weights[i];}return Mood::Normal;}
+ Mood baselineMood() const{return Profile::settings.mood==RemoteWire::ProfileWire::automaticMood?Mood::Normal:static_cast<Mood>(Profile::settings.mood);}
+ void profileChanged(uint32_t now){mood=baselineMood();begin(now);}
  void update(uint32_t now, bool appActive=false){using namespace Profile;
-  if(mood==Mood::Sleep){if(due(now,wakeAt)){mood=Mood::Normal;begin(now);}return;}
+  if(mood==Mood::Sleep){if(due(now,wakeAt)){mood=baselineMood();begin(now);}return;}
   if(!actionPreview && !appActive && !phrase && due(now,nextSleep)){mood=Mood::Sleep;phrase=nullptr;long base=scale(3000,20000,personality.laziness);wakeAt=now+random(base,base*2+1);return;}
   if(due(now,nextMood)){mood=chooseMood();nextMood=now+moodInterval();}
   if(phrase && due(now,phraseEnd)){phrase=nullptr;phraseId=0;}

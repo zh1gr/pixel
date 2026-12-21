@@ -30,6 +30,31 @@ static bool legacyValid(uint8_t type,uint16_t id){
         ((type==2||type==3)&&id>=131&&id<281);
 }
 int main(){
+ {
+  namespace W=RemoteWire::ProfileWire;
+  W::Settings v{};v.language=3;v.mood=8;v.autoTraits=0;
+  uint8_t values[6]={100,0,51,25,90,100};memcpy(v.traits,values,6);
+  const char* name="Жігер";v.nameLength=strlen(name);memcpy(v.name,name,v.nameLength+1);
+  uint8_t b[W::maxSize]{};auto n=W::encode(v,b,sizeof(b));
+  assert(n==21&&b[0]==1&&b[1]==3&&b[2]==8&&b[3]==0&&b[10]==10);
+  W::Settings decoded{};assert(W::decode(b,n,decoded)&&!strcmp(decoded.name,name)&&decoded.language==3&&!memcmp(decoded.traits,values,6));
+  RemoteWire::Command c{};c.op=RemoteWire::SetProfile;c.id=1;c.ttl=30;c.length=n;memcpy(c.payload,b,n);
+  uint8_t frame[RemoteWire::maxSize]{};RemoteWire::Command result{};
+  assert(RemoteWire::encode(c,frame,9+n)&&RemoteWire::decode(frame,9+n,result)&&RemoteWire::equal(c,result));
+  RemoteWire::Queue queue;assert(queue.offer(c,0).status==RemoteWire::Queued);assert(queue.finish(RemoteWire::Applied).status==RemoteWire::Applied);assert(queue.offer(c,1).status==RemoteWire::Applied);
+  for(unsigned i=0;i<n;++i)assert(!W::decode(b,i,decoded));
+  for(unsigned i:{0u,1u,2u,3u,4u,10u}){uint8_t old=b[i];b[i]=254;assert(!W::decode(b,n,decoded));b[i]=old;}
+  b[2]=5;assert(!W::decode(b,n,decoded));b[2]=8;
+  b[11]=0xC0;assert(!W::decode(b,n,decoded));
+  v.nameLength=0;v.name[0]=0;v.mood=255;v.autoTraits=1;assert(W::encode(v,b,sizeof(b))==11&&W::decode(b,11,decoded));
+  v.nameLength=64;for(unsigned i=0;i<64;i+=2){v.name[i]=char(0xD0);v.name[i+1]=char(0x90);}v.name[64]=0;
+  assert(W::encode(v,b,sizeof(b))==75&&W::decode(b,75,decoded));
+  memset(v.name,'A',33);v.nameLength=33;v.name[33]=0;assert(!W::valid(v));
+  v.nameLength=3;memcpy(v.name,"a\nb",4);assert(!W::valid(v));
+  c.op=RemoteWire::ResetProfile;c.length=0;assert(RemoteWire::valid(c));c.length=1;assert(!RemoteWire::valid(c));
+  std::cout<<"PASS: profile UTF-8, bounded names / traits / language / mood, legacy independent GATT, queue idempotency\n";
+ }
+
  using namespace Protocol;
  const uint16_t endian=1;
  assert(*reinterpret_cast<const uint8_t*>(&endian)==1); // deployed ESP32 is little endian

@@ -46,6 +46,16 @@ void processRemote(uint32_t now){
  const auto* p=social.remoteCommand();if(!p)return;
  const auto c=*p;
  using namespace RemoteWire;
+ // Profile commands are local, authenticated, and applied at a safe presentation boundary.
+ if(c.op==SetProfile||c.op==ResetProfile){
+  if(social.collectiveBusy()){social.finishRemoteCommand(Busy);return;}
+  if(remoteView.active()||social.reserved()||social.message(now)||app.active||behavior.phrase||activity.occupied())return;
+  Profile::Settings value=Profile::defaults();
+  if(c.op==SetProfile&&!RemoteWire::ProfileWire::decode(c.payload,c.length,value)){social.finishRemoteCommand(Invalid);return;}
+  if(!Profile::save(value)){social.finishRemoteCommand(Unavailable);return;}
+  behavior.profileChanged(now);animation.begin(now);social.profileChanged();
+  social.finishRemoteCommand(Applied);return;
+ }
  // Collective phone commands deliberately preempt autonomous activity.
  if(c.op==ConfirmedAction||c.op==ConfirmedText||c.op==ConfirmedMood){
   const uint8_t result=social.startConfirmed(c,now);
@@ -81,7 +91,7 @@ void setup(){
  if(!Profile::begin())Serial.println("Personality init failed; using default");
  Screen::begin();
  uint32_t now=millis();
- layout.begin(now);animation.begin(now);behavior.begin(now);app.begin(now);activityScheduler.begin(now);
+ layout.begin(now);animation.begin(now);behavior.profileChanged(now);app.begin(now);activityScheduler.begin(now);
  if(!social.begin())Serial.println("Radio init failed");
 }
 void loop(){
@@ -150,7 +160,7 @@ void loop(){
  }
  reportActivity(activity.update(now,allowStart));
  if((app.active||socialBusy||activity.running()||remoteView.active())&&behavior.mood==Mood::Sleep){
-  behavior.mood=Mood::Normal;behavior.begin(now);
+  behavior.profileChanged(now);
  }
  Power::report(now,social.count());
  const char* socialMessage=social.message(now);

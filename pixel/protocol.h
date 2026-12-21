@@ -295,8 +295,9 @@ constexpr char service[]="a7e10000-7c9d-46c8-b330-6a85734b5000";
 constexpr char command[]="a7e10001-7c9d-46c8-b330-6a85734b5000";
 constexpr char receipt[]="a7e10002-7c9d-46c8-b330-6a85734b5000";
 constexpr char info[]="a7e10003-7c9d-46c8-b330-6a85734b5000";
-constexpr size_t maxText=96,maxGroupText=48,headerSize=9,maxSize=headerSize+maxText,receiptSize=12,infoSize=16,extendedInfoSize=27;
-enum Op:uint8_t { Ping=1,Action=2,Mood=3,Text=4,RGB=5,Clear=6,CollectiveAction=7,CollectiveText=8,ConfirmedAction=9,ConfirmedText=10,ConfirmedMood=11 };
+constexpr char profile[]="a7e10004-7c9d-46c8-b330-6a85734b5000";
+constexpr size_t maxText=96,maxGroupText=48,headerSize=9,maxSize=headerSize+maxText,receiptSize=12,infoSize=16,extendedInfoSize=27,profileInfoSize=28;
+enum Op:uint8_t { Ping=1,Action=2,Mood=3,Text=4,RGB=5,Clear=6,CollectiveAction=7,CollectiveText=8,ConfirmedAction=9,ConfirmedText=10,ConfirmedMood=11,SetProfile=12,ResetProfile=13 };
 enum Status:uint8_t { Ready=0,Queued=1,Applied=2,Expired=3,Invalid=4,Busy=5,Unsupported=6,Conflict=7,Stale=8,Unavailable=9 };
 struct Command{
  uint32_t id=0;
@@ -324,10 +325,43 @@ inline bool textValid(const uint8_t* b,size_t n){
  }
  return true;
 }
+// Persistent profile is local-only; the v4/mesh identity is never editable.
+namespace ProfileWire {
+constexpr uint8_t version=1,automaticMood=255,automaticTraits=1;
+constexpr size_t maxName=64,maxChars=32,header=11,maxSize=header+maxName;
+struct Settings {
+ uint8_t language=0,mood=automaticMood,autoTraits=automaticTraits,traits[6]{};
+ uint8_t nameLength=0;char name[maxName+1]{};
+};
+inline bool nameValid(const uint8_t* b,size_t n){
+ if(n>maxName||(!b&&n))return false;
+ if(!n)return true;
+ if(!textValid(b,n))return false;
+ unsigned chars=0;for(size_t i=0;i<n;++i)if((b[i]&0xc0)!=0x80)++chars;
+ return chars<=maxChars;
+}
+inline bool valid(const Settings& s){
+ if(s.language>3||(s.mood!=automaticMood&&(s.mood>11||s.mood==5))||s.autoTraits>1)return false;
+ for(auto t:s.traits)if(t>100)return false;
+ return s.nameLength<=maxName&&s.name[s.nameLength]==0&&nameValid(reinterpret_cast<const uint8_t*>(s.name),s.nameLength);
+}
+inline size_t encode(const Settings& s,uint8_t* b,size_t capacity){
+ if(!b||!valid(s)||capacity<header+s.nameLength)return 0;
+ b[0]=version;b[1]=s.language;b[2]=s.mood;b[3]=s.autoTraits;std::memcpy(b+4,s.traits,6);b[10]=s.nameLength;
+ std::memcpy(b+header,s.name,s.nameLength);return header+s.nameLength;
+}
+inline bool decode(const uint8_t* b,size_t n,Settings& s){
+ if(!b||n<header||n>maxSize||b[0]!=version||n!=header+b[10])return false;
+ Settings v{};v.language=b[1];v.mood=b[2];v.autoTraits=b[3];std::memcpy(v.traits,b+4,6);v.nameLength=b[10];
+ std::memcpy(v.name,b+header,v.nameLength);if(!valid(v))return false;
+ s=v;return true;
+}
+}
 inline bool valid(const Command& c){
  if(!c.id||c.ttl<1||c.ttl>60||c.length>maxText)return false;
  switch(c.op){
- case Ping:case Clear:return c.length==0&&c.duration==0;
+ case Ping:case Clear:case ResetProfile:return c.length==0&&c.duration==0;
+ case SetProfile:{ProfileWire::Settings settings{};return c.duration==0&&ProfileWire::decode(c.payload,c.length,settings);}
  case Action:case CollectiveAction:case ConfirmedAction:return c.length==1&&c.payload[0]>=1&&c.payload[0]<=12&&c.duration==0;
  case Mood:case ConfirmedMood:return c.length==1&&c.payload[0]<=11&&c.duration>=1&&c.duration<=30;
  case CollectiveText:case ConfirmedText:if(c.length>maxGroupText)return false;[[fallthrough]];
