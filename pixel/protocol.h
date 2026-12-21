@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 zh1gr — PIXEL; https://github.com/zh1gr/pix
-// GPLv3 §7(b) attribution: see pixel/README.md and LICENSE.
+// GPLv3 §7(b) attribution: see project README.md and LICENSE.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -295,8 +295,8 @@ constexpr char service[]="a7e10000-7c9d-46c8-b330-6a85734b5000";
 constexpr char command[]="a7e10001-7c9d-46c8-b330-6a85734b5000";
 constexpr char receipt[]="a7e10002-7c9d-46c8-b330-6a85734b5000";
 constexpr char info[]="a7e10003-7c9d-46c8-b330-6a85734b5000";
-constexpr size_t maxText=96,maxGroupText=48,headerSize=9,maxSize=headerSize+maxText,receiptSize=12,infoSize=16;
-enum Op:uint8_t { Ping=1,Action=2,Mood=3,Text=4,RGB=5,Clear=6,CollectiveAction=7,CollectiveText=8 };
+constexpr size_t maxText=96,maxGroupText=48,headerSize=9,maxSize=headerSize+maxText,receiptSize=12,infoSize=16,extendedInfoSize=27;
+enum Op:uint8_t { Ping=1,Action=2,Mood=3,Text=4,RGB=5,Clear=6,CollectiveAction=7,CollectiveText=8,ConfirmedAction=9,ConfirmedText=10,ConfirmedMood=11 };
 enum Status:uint8_t { Ready=0,Queued=1,Applied=2,Expired=3,Invalid=4,Busy=5,Unsupported=6,Conflict=7,Stale=8,Unavailable=9 };
 struct Command{
  uint32_t id=0;
@@ -328,9 +328,9 @@ inline bool valid(const Command& c){
  if(!c.id||c.ttl<1||c.ttl>60||c.length>maxText)return false;
  switch(c.op){
  case Ping:case Clear:return c.length==0&&c.duration==0;
- case Action:case CollectiveAction:return c.length==1&&c.payload[0]>=1&&c.payload[0]<=12&&c.duration==0;
- case Mood:return c.length==1&&c.payload[0]<=11&&c.duration>=1&&c.duration<=30;
- case CollectiveText:if(c.length>maxGroupText)return false;[[fallthrough]];
+ case Action:case CollectiveAction:case ConfirmedAction:return c.length==1&&c.payload[0]>=1&&c.payload[0]<=12&&c.duration==0;
+ case Mood:case ConfirmedMood:return c.length==1&&c.payload[0]<=11&&c.duration>=1&&c.duration<=30;
+ case CollectiveText:case ConfirmedText:if(c.length>maxGroupText)return false;[[fallthrough]];
  case Text:return (c.duration==0||(c.duration>=10&&c.duration<=60))&&textValid(c.payload,c.length);
  case RGB:return c.length==3&&c.duration>=1&&c.duration<=5&&c.payload[0]<=32&&c.payload[1]<=32&&c.payload[2]<=32;
  default:return false;
@@ -689,6 +689,252 @@ public:
   RemoteWire::Command out{};out.op=RemoteWire::CollectiveText;out.id=event_.id;out.ttl=60;out.duration=bytes_[0];out.length=(event_.count-1)*C+event_.tail-1;
   std::memcpy(out.payload,bytes_+1,out.length);retire(now);
   if(!RemoteWire::valid(out))return false;out.op=RemoteWire::Text;c=out;return true;
+ }
+};
+}
+
+// G2: confirmed phone events. Separate magics keep every deployed decoder and
+// command unchanged. Payload kind is independent of firmware presentation IDs.
+namespace ConfirmedWire {
+constexpr size_t size=28,chunk=4,maxPayload=50,maxFragments=13;
+constexpr uint32_t maxLeadMs=70000,holdMs=500,gapMs=100;
+enum Type:uint8_t { Data=0,Ready=1,Commit=2,Ack=3,Abort=4 };
+enum Kind:uint8_t { Action=1,Text=2,Mood=3,AssetRef=4 }; // AssetRef reserved, not accepted yet.
+struct Frame {
+ uint8_t sender[6]{},type=Data,hops=0,round=0,index=0,count=0,tail=0,data[6]{};
+ uint32_t id=0;uint16_t remaining=0;
+};
+inline bool valid(const Frame& f){
+ if(!f.id||MeshWire::zero(f.sender)||f.type>Abort)return false;
+ if(f.type==Data){
+  if(!f.count||f.count>maxFragments||f.index>=f.count||!f.tail||f.tail>chunk||f.hops>3||!f.remaining||f.remaining>maxLeadMs/10)return false;
+  unsigned n=(f.count-1)*chunk+f.tail;
+  if(n<3||n>maxPayload)return false;
+  if(f.index==f.count-1)for(unsigned i=f.tail;i<chunk;++i)if(f.data[i])return false;
+  return true;
+ }
+ if(f.round>15)return false;
+ if(f.type==Ready||f.type==Ack)return f.hops>=1&&f.hops<=4&&!MeshWire::zero(f.data)&&!MeshWire::equal(f.data,f.sender)&&!f.remaining;
+ if(f.hops>3)return false;
+ if(f.type==Commit)return f.remaining>0&&f.remaining<=maxLeadMs/10;
+ return !f.remaining&&!Protocol::read32(f.data);
+}
+inline bool encode(const Frame& f,uint8_t* b,size_t n,const uint8_t* key){
+ if(!b||!key||n!=size||!valid(f))return false;
+ memset(b,0,n);Protocol::write16(b,Protocol::company);memcpy(b+2,f.sender,6);b[8]='G';b[9]=f.type==Data?'2':'C';
+ Protocol::write32(b+10,f.id);
+ if(f.type==Data){
+  Protocol::write16(b+14,f.remaining);b[16]=uint8_t((f.index<<4)|(f.count-1));b[17]=uint8_t(f.hops|((f.tail-1)<<2));memcpy(b+18,f.data,4);
+ }else{
+  b[16]=f.type;b[17]=uint8_t((f.round<<4)|f.hops);
+  if(f.type==Ready||f.type==Ack){memcpy(b+14,f.data,2);memcpy(b+18,f.data+2,4);}
+  else {Protocol::write16(b+14,f.remaining);memcpy(b+18,f.data,4);}
+ }
+ auto tag=CollectiveWire::sipHash(b,22,key);for(unsigned i=0;i<6;++i)b[22+i]=uint8_t(tag>>(8*i));return true;
+}
+inline bool decode(const uint8_t* b,size_t n,Frame& f,const uint8_t* key){
+ if(!b||!key||n!=size||Protocol::read16(b)!=Protocol::company||b[8]!='G'||(b[9]!='2'&&b[9]!='C'))return false;
+ auto tag=CollectiveWire::sipHash(b,22,key);uint8_t diff=0;for(unsigned i=0;i<6;++i)diff|=uint8_t(b[22+i]^uint8_t(tag>>(8*i)));if(diff)return false;
+ Frame d{};memcpy(d.sender,b+2,6);d.id=Protocol::read32(b+10);
+ if(b[9]=='2'){
+  if(b[17]&0xf0)return false;
+  d.remaining=Protocol::read16(b+14);d.index=b[16]>>4;d.count=(b[16]&15)+1;d.hops=b[17]&3;d.tail=((b[17]>>2)&3)+1;memcpy(d.data,b+18,4);
+ }else{
+  d.type=b[16];if(d.type==Data)return false;
+  d.round=b[17]>>4;d.hops=b[17]&15;
+  if(d.type==Ready||d.type==Ack){memcpy(d.data,b+14,2);memcpy(d.data+2,b+18,4);}
+  else{d.remaining=Protocol::read16(b+14);memcpy(d.data,b+18,4);}
+ }
+ if(!valid(d))return false;f=d;return true;
+}
+inline uint32_t digest(const uint8_t* b,unsigned n){uint32_t h=2166136261u;for(unsigned i=0;i<n;++i)h=(h^b[i])*16777619u;return h;}
+constexpr uint32_t extra(unsigned n){return n>4?n-4:0;}
+constexpr uint32_t prepareMs(uint8_t kind,unsigned length,unsigned peers){
+ return (kind==Text?16000+((length+2+3)/4>4?((length+2+3)/4-4)*1000:0):12000)+extra(peers)*400;
+}
+constexpr uint32_t commitMs(unsigned peers){return 8000+extra(peers)*250;}
+}
+namespace Confirmed {
+enum Phase:uint8_t { Idle=0,Preparing=1,Committed=2,Started=3,Aborted=4,Missed=5 };
+struct Report{uint32_t request=0;uint8_t phase=Idle,expected=0,ready=0,acked=0;uint16_t seconds=0;};
+class Session {
+ using F=ConfirmedWire::Frame;
+ static constexpr unsigned N=ConfirmedWire::maxFragments,C=ConfirmedWire::chunk;
+ uint8_t local_[6]{},leader_[6]{},bytes_[N*C]{},depth_=0,count_=0,tail_=0;
+ uint8_t attempts_[N]{},hop_[N]{};
+ uint32_t dataDue_[N]{},id_=0,at_=0,cutoff_=0,created_=0,terminalAt_=0,nextControl_=0;
+ uint16_t got_=0,pending_=0;
+ uint8_t phase_=Idle,round_=0,expected_=0,ready_=0,ack_=0;
+ bool owner_=false,readySent_=false,validPayload_=false;
+ RemoteWire::Command presentation_{};
+ uint32_t request_=0;
+ struct Peer{uint8_t mac[6]{};bool ready=false,ack=false;} peers_[48]{};
+ struct Recent{uint8_t mac[6]{};uint32_t id=0,at=0;} recent_[32]{};unsigned pos_=0;
+ struct Control{F f{};uint32_t dueAt=0;uint8_t sent=0;bool used=false;} ctrl_[120]{};
+ static bool due(uint32_t now,uint32_t at){return int32_t(now-at)>=0;}
+ bool matches(const F& f)const{return id_==f.id&&MeshWire::equal(leader_,f.sender);}
+ bool seen(const F& f,uint32_t now)const{for(const auto& r:recent_)if(r.id==f.id&&MeshWire::equal(r.mac,f.sender)&&now-r.at<90000)return true;return false;}
+ void remember(uint32_t now){if(!id_)return;auto& r=recent_[pos_++%32];memcpy(r.mac,leader_,6);r.id=id_;r.at=now;}
+ uint32_t delay(const F& f)const{uint32_t h=f.id^uint32_t(f.type+17*f.index+f.round)*0x9e3779b9u;for(auto b:local_)h=(h^b)*16777619u;for(auto b:f.sender)h=(h^b)*16777619u;return 80+h%420;}
+ unsigned length()const{return count_?(count_-1)*C+tail_:0;}
+ bool complete()const{return count_&&got_==uint16_t((1u<<count_)-1);}
+ uint32_t digest()const{return ConfirmedWire::digest(bytes_,length());}
+ bool parse(){
+  if(!complete()||length()<3)return false;
+  RemoteWire::Command p{};p.id=id_;p.ttl=60;p.duration=bytes_[1];p.length=length()-2;
+  switch(bytes_[0]){
+   case ConfirmedWire::Action:p.op=RemoteWire::Action;break;
+   case ConfirmedWire::Text:p.op=RemoteWire::Text;break;
+   case ConfirmedWire::Mood:p.op=RemoteWire::Mood;break;
+   default:return false;
+  }
+  memcpy(p.payload,bytes_+2,p.length);if(!RemoteWire::valid(p))return false;presentation_=p;return true;
+ }
+ void reset(const uint8_t* leader,uint32_t id,uint32_t now,uint32_t start,bool owner){
+  remember(now);memcpy(leader_,leader,6);id_=id;at_=start;created_=now;owner_=owner;
+  phase_=Preparing;round_=expected_=ready_=ack_=depth_=count_=tail_=0;
+  got_=pending_=0;readySent_=validPayload_=false;request_=0;presentation_={};
+  memset(bytes_,0,sizeof(bytes_));memset(attempts_,0,sizeof(attempts_));for(auto& s:ctrl_)s={};for(auto& p:peers_)p={};
+ }
+ void terminate(uint8_t phase,uint32_t now){phase_=phase;terminalAt_=now;pending_=0;}
+ void enqueue(F f,uint32_t now,bool own=false){
+  // One bounded entry per sender/type/round. Keep exhausted entries for dedup.
+  Control* slot=nullptr;
+  for(auto& s:ctrl_){
+   if(s.used&&s.f.type==f.type&&s.f.round==f.round&&MeshWire::equal(s.f.sender,f.sender))return;
+   if(!s.used&&!slot)slot=&s;
+  }
+  if(!slot)return;slot->used=true;slot->f=f;slot->sent=0;slot->dueAt=now+(own?delay(f)/2:delay(f));
+ }
+ void response(uint8_t type,uint32_t now){
+  F f{};memcpy(f.sender,local_,6);memcpy(f.data,leader_,6);f.id=id_;f.type=type;f.hops=depth_;enqueue(f,now,true);
+ }
+ void ownControl(uint8_t type,uint32_t now){
+  F f{};memcpy(f.sender,leader_,6);f.id=id_;f.type=type;f.round=round_++;
+  if(type==ConfirmedWire::Commit){f.remaining=uint16_t((at_-now+9)/10);Protocol::write32(f.data,digest());}
+  enqueue(f,now,true);nextControl_=now+1600;
+ }
+ void abort(uint32_t now){terminate(Aborted,now);round_=0;nextControl_=now;}
+ void advance(uint32_t now){
+  if(owner_&&phase_==Preparing){
+   if(due(now,cutoff_))abort(now);
+   else if(ready_==expected_&&now-created_>=500){phase_=Committed;pending_=0;round_=0;nextControl_=now;}
+  }
+  if((phase_==Preparing||phase_==Committed)&&due(now,at_+1500)){terminate(Missed,now);}
+  if(phase_==Preparing&&!owner_&&due(now,at_))terminate(Missed,now);
+  if(owner_&&phase_==Committed&&!due(now,at_)&&round_<16&&due(now,nextControl_)&&(round_<3||ack_<expected_))ownControl(ConfirmedWire::Commit,now);
+  if(owner_&&phase_==Aborted&&round_<3&&due(now,nextControl_)&&now-terminalAt_<5000)ownControl(ConfirmedWire::Abort,now);
+ }
+ bool controlAllowed(const F& f,uint32_t now)const{
+  if(f.type==ConfirmedWire::Abort)return phase_==Aborted&&now-terminalAt_<5000;
+  if(f.type==ConfirmedWire::Ready)return phase_==Preparing&&!due(now,at_);
+  if(f.type==ConfirmedWire::Commit)return phase_==Committed&&!due(now,at_);
+  return f.type==ConfirmedWire::Ack&&(phase_==Committed||phase_==Started)&&!due(now,at_+3000);
+ }
+public:
+ void begin(const uint8_t* mac){memcpy(local_,mac,6);}
+ bool busy()const{return phase_==Preparing||phase_==Committed;}
+ uint8_t phase()const{return phase_;}
+ uint32_t eventId()const{return id_;}
+ const uint8_t* leader()const{return leader_;}
+ uint32_t startAt()const{return at_;}
+ uint8_t kind()const{return validPayload_?bytes_[0]:0;}
+ void tick(uint32_t now){advance(now);}
+ bool hasTx(uint32_t now)const{
+  if(phase_==Preparing&&!due(now,at_)&&pending_)return true;
+  if(owner_&&phase_==Aborted&&round_<3&&now-terminalAt_<5000)return true;
+  for(const auto& s:ctrl_)if(s.used&&s.sent<2&&controlAllowed(s.f,now))return true;
+  return false;
+ }
+ Report report(uint32_t now)const{
+  if(!owner_)return {};
+  return {request_,phase_,expected_,ready_,ack_,uint16_t(busy()&&!due(now,at_)?(at_-now+999)/1000:0)};
+ }
+ bool start(const RemoteWire::Command& c,uint32_t id,uint32_t now,const uint8_t (*members)[6],unsigned n){
+  if(busy()||hasTx(now)||!id||n>48||!RemoteWire::valid(c)||(c.op!=RemoteWire::ConfirmedAction&&c.op!=RemoteWire::ConfirmedText&&c.op!=RemoteWire::ConfirmedMood))return false;
+  uint8_t k=c.op==RemoteWire::ConfirmedAction?ConfirmedWire::Action:c.op==RemoteWire::ConfirmedText?ConfirmedWire::Text:ConfirmedWire::Mood;
+  auto prep=ConfirmedWire::prepareMs(k,c.length,n),commit=ConfirmedWire::commitMs(n);
+  reset(local_,id,now,now+prep+commit,true);cutoff_=now+prep;request_=c.id;
+  for(unsigned i=0;i<n;++i){
+   if(MeshWire::zero(members[i])||MeshWire::equal(members[i],local_))continue;bool duplicate=false;
+   for(unsigned j=0;j<expected_;++j)if(MeshWire::equal(peers_[j].mac,members[i]))duplicate=true;
+   if(!duplicate)memcpy(peers_[expected_++].mac,members[i],6);
+  }
+  unsigned len=c.length+2;count_=(len+C-1)/C;tail_=(len-1)%C+1;bytes_[0]=k;bytes_[1]=c.duration;memcpy(bytes_+2,c.payload,c.length);
+  got_=pending_=uint16_t((1u<<count_)-1);for(unsigned i=0;i<count_;++i){hop_[i]=0;dataDue_[i]=now;}
+  validPayload_=parse();return validPayload_;
+ }
+ bool receive(const F& f,uint32_t now,uint32_t rx,bool available){
+  if(!ConfirmedWire::valid(f)||MeshWire::equal(f.sender,local_)||int32_t(now-rx)>1500)return false;
+  advance(now);
+  if(f.type==ConfirmedWire::Data){
+   if(owner_&&busy())return false;
+   if(!busy()){
+    if(!available||hasTx(now)||matches(f)||seen(f,now))return false;
+    uint32_t estimate=rx+uint32_t(f.remaining)*10;if(due(now,estimate))return false;
+    reset(f.sender,f.id,now,estimate,false);count_=f.count;tail_=f.tail;depth_=f.hops+1;
+   }
+   if(!matches(f)||phase_!=Preparing||f.count!=count_||f.tail!=tail_)return false;
+   const auto estimate=rx+uint32_t(f.remaining)*10;if(due(now,estimate)||due(now,at_))return false;
+   uint16_t bit=uint16_t(1u<<f.index);
+   if(got_&bit){if(memcmp(bytes_+f.index*C,f.data,C))return false;}
+   else{memcpy(bytes_+f.index*C,f.data,C);got_|=bit;}
+   if(int32_t(estimate-at_)<0)at_=estimate;
+   if(f.hops+1<depth_)depth_=f.hops+1;
+   if(f.hops<3){
+    if(!(pending_&bit)&&!attempts_[f.index]){pending_|=bit;hop_[f.index]=f.hops+1;dataDue_[f.index]=now+delay(f);}
+    else if((pending_&bit)&&f.hops+1<hop_[f.index])hop_[f.index]=f.hops+1;
+   }
+   if(!validPayload_&&complete()){validPayload_=parse();if(validPayload_)response(ConfirmedWire::Ready,now);}
+   return true;
+  }
+  if(f.id!=id_)return false;
+  if(f.type==ConfirmedWire::Ready||f.type==ConfirmedWire::Ack){
+   if(!MeshWire::equal(f.data,leader_))return false;
+   if(owner_){
+    if((f.type==ConfirmedWire::Ready&&phase_!=Preparing)||(f.type==ConfirmedWire::Ack&&phase_!=Committed&&phase_!=Started)||due(now,at_+3000))return false;
+    for(unsigned i=0;i<expected_;++i)if(MeshWire::equal(peers_[i].mac,f.sender)){
+     if(f.type==ConfirmedWire::Ready&&!peers_[i].ready){peers_[i].ready=true;++ready_;}
+     if(f.type==ConfirmedWire::Ack&&peers_[i].ready&&!peers_[i].ack){peers_[i].ack=true;++ack_;}
+     return true;
+    }
+    return false;
+   }
+   if(depth_&&depth_<f.hops&&controlAllowed(f,now)){F r=f;r.hops=depth_;enqueue(r,now);return true;}
+   return false;
+  }
+  if(!matches(f)||owner_)return false;
+  if(f.type==ConfirmedWire::Abort){
+   if(phase_==Preparing)terminate(Aborted,now);
+   if(phase_!=Aborted||now-terminalAt_>=5000)return false;
+   if(f.hops<3){F r=f;++r.hops;enqueue(r,now);}return true;
+  }
+  if(f.type!=ConfirmedWire::Commit||(phase_!=Preparing&&phase_!=Committed)||!validPayload_||!readySent_||Protocol::read32(f.data)!=digest())return false;
+  const auto estimate=rx+uint32_t(f.remaining)*10;
+  if(due(now,estimate)||due(now,at_))return false;
+  if(int32_t(estimate-at_)<0)at_=estimate;
+  if(phase_==Preparing){phase_=Committed;pending_=0;response(ConfirmedWire::Ack,now);}
+  if(f.hops<3){F r=f;++r.hops;enqueue(r,now);}return true;
+ }
+ bool take(uint32_t now,F& f){
+  advance(now);
+  int selected=-1;for(unsigned i=0;i<120;++i){auto& s=ctrl_[i];if(s.used&&s.sent<2&&controlAllowed(s.f,now)&&due(now,s.dueAt)){
+   if(selected<0||s.sent<ctrl_[selected].sent||(s.sent==ctrl_[selected].sent&&int32_t(s.dueAt-ctrl_[selected].dueAt)<0))selected=i;
+  }}
+  if(selected>=0){auto& s=ctrl_[selected];f=s.f;if(f.type==ConfirmedWire::Commit)f.remaining=uint16_t((at_-now+9)/10);
+   if(f.type==ConfirmedWire::Ready&&MeshWire::equal(f.sender,local_))readySent_=true;
+   ++s.sent;s.dueAt=now+1100;return true;
+  }
+  if(phase_!=Preparing||due(now,at_))return false;
+  unsigned i=N;for(unsigned j=0;j<count_;++j)if((pending_&(1u<<j))&&due(now,dataDue_[j])&&(i==N||attempts_[j]<attempts_[i]||(attempts_[j]==attempts_[i]&&int32_t(dataDue_[j]-dataDue_[i])<0)))i=j;
+  if(i==N)return false;
+  f={};f.id=id_;memcpy(f.sender,leader_,6);f.index=i;f.count=count_;f.tail=tail_;f.hops=hop_[i];f.remaining=uint16_t((at_-now+9)/10);memcpy(f.data,bytes_+i*C,C);
+  if(++attempts_[i]>=(count_<=8?3:2))pending_&=uint16_t(~(1u<<i));else dataDue_[i]=now+1000;return true;
+ }
+ bool launch(uint32_t now,bool idle,uint8_t op,RemoteWire::Command& out){
+  advance(now);
+  if(phase_!=Committed||!idle||!due(now,at_)||!validPayload_||presentation_.op!=op)return false;
+  out=presentation_;terminate(Started,now);return true;
  }
 };
 }

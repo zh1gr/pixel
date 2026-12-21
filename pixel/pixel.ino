@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 zh1gr — PIXEL; https://github.com/zh1gr/pix
-// GPLv3 §7(b) attribution: see pixel/README.md and LICENSE.
+// GPLv3 §7(b) attribution: see project README.md and LICENSE.
 #include <Arduino.h>
 #include <esp_system.h>
 #include "config.h"
@@ -47,6 +47,10 @@ void processRemote(uint32_t now){
  const auto c=*p;
  using namespace RemoteWire;
  // Collective phone commands deliberately preempt autonomous activity.
+ if(c.op==ConfirmedAction||c.op==ConfirmedText||c.op==ConfirmedMood){
+  const uint8_t result=social.startConfirmed(c,now);
+  social.finishRemoteCommand(result,result==Applied?uint8_t(social.count()):0);return;
+ }
  if(c.op==CollectiveAction||c.op==CollectiveText){
   const uint8_t result=c.op==CollectiveText?social.startCollectiveText(c,now):social.startCollective(c.payload[0],now);
   social.finishRemoteCommand(result,result==Applied?uint8_t(social.count()):0);return;
@@ -160,7 +164,7 @@ void loop(){
  // The recovery stage lets the face expand smoothly back to the idle layout.
  layout.update(now,hasTitle||activity.compact(now));
  const bool speaking=app.active||behavior.phrase!=nullptr||socialMessage!=nullptr||social.reserved()||activity.running()||remoteView.active();
- const Mood visibleMood=remoteView.displayMood(behavior.mood);
+ const Mood visibleMood=collectiveView.displayMood(remoteView.displayMood(behavior.mood));
  const bool sleeping=visibleMood==Mood::Sleep&&!activity.running();
  if(now-lastFrame<Power::frameInterval(speaking,sleeping)){Power::idle();return;}
  lastFrame=now;

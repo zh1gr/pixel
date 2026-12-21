@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 zh1gr — PIXEL; https://github.com/zh1gr/pix
-// GPLv3 §7(b) attribution: see pixel/README.md and LICENSE.
+// GPLv3 §7(b) attribution: see project README.md and LICENSE.
 #pragma once
 #include <Arduino.h>
 #include <WiFi.h>
@@ -199,6 +199,9 @@ class Social {
  struct GroupTextEvent {GroupTextWire::Frame frame;uint32_t receivedAt;};
  static inline QueueHandle_t textInbox=nullptr;
  GroupText::Session groupText;
+ struct ConfirmedEvent {ConfirmedWire::Frame frame;uint32_t receivedAt;};
+ static inline QueueHandle_t confirmedInbox=nullptr;
+ Confirmed::Session confirmed;
  bool collectivePlaying=false;uint32_t collectiveReleaseAt=0;
  Mesh::Router router;
  uint32_t meshBoot=1,nextMeshPresence=0,meshHoldUntil=0,meshNextAt=0,lastGroupAt=0;
@@ -288,10 +291,15 @@ class Social {
   if(!remoteInfo)return;
   const uint8_t caps=remoteCaps(),total=uint8_t(count()),direct=uint8_t(directCount());
   remoteSnapshot.store(uint32_t(total)|(uint32_t(direct)<<8)|(uint32_t(caps)<<16));
-  uint8_t bytes[RemoteWire::infoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
+  uint8_t bytes[RemoteWire::extendedInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
   memcpy(bytes+5,own,6);bytes[11]=total;bytes[12]=direct;bytes[13]=caps;bytes[14]=uint8_t(Profile::language);
   bytes[15]=uint8_t(Power::thermal);
-  remoteInfo->setValue(bytes,sizeof(bytes));
+  if(confirmedInbox){
+   const auto r=confirmed.report(millis());
+   bytes[16]=1;bytes[17]=r.phase;bytes[18]=r.expected;bytes[19]=r.ready;bytes[20]=r.acked;
+   Protocol::write16(bytes+21,r.seconds);Protocol::write32(bytes+23,r.request);
+   remoteInfo->setValue(bytes,sizeof(bytes));
+  }else remoteInfo->setValue(bytes,RemoteWire::infoSize);
  }
  bool beginRemote(){
   if(!Profile::remoteControl)return false;
@@ -307,7 +315,7 @@ class Social {
   auto* service=remoteServer->createService(RemoteWire::service);if(!service)return false;
   auto* cmd=service->createCharacteristic(RemoteWire::command,NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_ENC|NIMBLE_PROPERTY::WRITE_AUTHEN,RemoteWire::maxSize);
   remoteReceipt=service->createCharacteristic(RemoteWire::receipt,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN|NIMBLE_PROPERTY::NOTIFY,RemoteWire::receiptSize);
-  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::infoSize);
+  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::extendedInfoSize);
   if(!cmd||!remoteReceipt||!remoteInfo)return false;
   cmd->setCallbacks(&remoteCharacteristicCallbacks);
   remoteReceipt->setCallbacks(&remoteCharacteristicCallbacks);
@@ -376,7 +384,7 @@ class Social {
   groupAdvertised=false;nextSend=now;
  }
  void updateRemoteAdvertising(uint32_t now){
-  if(!canPhoneConnect()||remoteOnAir||collective.busy()||groupText.busy()||!due(now,nextRemoteAt)||!radioFree(now))return;
+  if(!canPhoneConnect()||remoteOnAir||collective.busy()||groupText.busy()||confirmed.busy()||confirmed.hasTx(now)||!due(now,nextRemoteAt)||!radioFree(now))return;
   if(waiting||answering||acking||group.busy()||(baseSent&&now-lastBaseAt<1000))return;
   // General-discoverable fallback for phone scanners; network frames are
   // themselves connectable and advertise the same service via scan response.
@@ -434,7 +442,9 @@ class Social {
    CollectiveEvent c{};c.receivedAt=g.receivedAt;
    if(collectiveInbox&&CollectiveWire::decode(bytes,data.size(),c.frame,Profile::collectiveKey)){xQueueSend(collectiveInbox,&c,0);return;}
    GroupTextEvent t{};t.receivedAt=g.receivedAt;
-   if(textInbox&&GroupTextWire::decode(bytes,data.size(),t.frame,Profile::collectiveKey))xQueueSend(textInbox,&t,0);
+   if(textInbox&&GroupTextWire::decode(bytes,data.size(),t.frame,Profile::collectiveKey)){xQueueSend(textInbox,&t,0);return;}
+   ConfirmedEvent g2{};g2.receivedAt=millis();
+   if(confirmedInbox&&ConfirmedWire::decode(bytes,data.size(),g2.frame,Profile::collectiveKey))xQueueSend(confirmedInbox,&g2,0);
   }
  };
  static inline ScanCallbacks scanCallbacks;
@@ -514,9 +524,26 @@ class Social {
   }
   if(collective.expire(now)){resumeAfterCollective(now);Serial.println("[COLLECTIVE] missed start; cancelled");}
   if(groupText.expire(now)){resumeAfterCollective(now);Serial.println("[GROUP TEXT] missed or incomplete; cancelled");}
+  const bool wasConfirmed=confirmed.busy();const auto prior=confirmed.phase();
+  confirmed.tick(now);
+  if(wasConfirmed&&!confirmed.busy()){resumeAfterCollective(now);Serial.println("[CONFIRMED] timeout/abort");}
+  if(prior!=confirmed.phase()){
+   const auto r=confirmed.report(now);Serial.printf("[CONFIRMED] phase=%u ready=%u/%u ack=%u\n",r.phase,r.ready,r.expected,r.acked);
+  }
+  ConfirmedEvent g2{};
+  for(unsigned i=0;confirmedInbox&&i<64&&xQueueReceive(confirmedInbox,&g2,0)==pdTRUE;++i){
+   const bool before=confirmed.busy();
+   const bool allow=!collectivePlaying&&!collective.busy()&&!groupText.busy()&&Power::thermal!=Power::Thermal::Hot;
+   // Even if autonomous dialogue/actor is occupied, the first valid PREPARE reserves it.
+   if(confirmed.receive(g2.frame,now,g2.receivedAt,allow)&&!before&&confirmed.busy()){
+    preemptSocialForCollective(now);
+    Serial.printf("[CONFIRMED] prepare id=%lu\n",(unsigned long)g2.frame.id);
+   }
+   if(before&&!confirmed.busy()){resumeAfterCollective(now);Serial.println("[CONFIRMED] cancelled");}
+  }
   CollectiveEvent c{};
   for(unsigned i=0;i<24&&xQueueReceive(collectiveInbox,&c,0)==pdTRUE;++i){
-   if(collectivePlaying||(groupText.busy()&&(due(now,groupText.startAt())||!earlierEvent(c.frame.origin,c.frame.id,groupText.event().origin,groupText.event().id)))){collective.ignore(c.frame,now);continue;}
+   if(confirmed.busy()||collectivePlaying||(groupText.busy()&&(due(now,groupText.startAt())||!earlierEvent(c.frame.origin,c.frame.id,groupText.event().origin,groupText.event().id)))){collective.ignore(c.frame,now);continue;}
    const bool changed=!collective.busy()||collective.event().id!=c.frame.id||!MeshWire::equal(collective.event().origin,c.frame.origin);
    if(collective.receive(c.frame,now,c.receivedAt)&&changed){
     groupText.cancel(now);
@@ -526,7 +553,7 @@ class Social {
   }
   GroupTextEvent t{};
   for(unsigned i=0;textInbox&&i<48&&xQueueReceive(textInbox,&t,0)==pdTRUE;++i){
-   if(collectivePlaying||(collective.busy()&&(due(now,collective.startAt())||!earlierEvent(t.frame.origin,t.frame.id,collective.event().origin,collective.event().id)))){groupText.ignore(t.frame,now);continue;}
+   if(confirmed.busy()||collectivePlaying||(collective.busy()&&(due(now,collective.startAt())||!earlierEvent(t.frame.origin,t.frame.id,collective.event().origin,collective.event().id)))){groupText.ignore(t.frame,now);continue;}
    const bool changed=!groupText.busy()||groupText.event().id!=t.frame.id||!MeshWire::equal(groupText.event().origin,t.frame.origin);
    if(groupText.receive(t.frame,now,t.receivedAt)&&changed){
     collective.cancel(now);preemptSocialForCollective(now);
@@ -534,9 +561,21 @@ class Social {
    }
   }
  }
- bool urgentPending(uint32_t now) const{return collective.hasPending(now)||groupText.hasPending(now);}
+ bool urgentPending(uint32_t now) const{return confirmed.hasTx(now)||collective.hasPending(now)||groupText.hasPending(now);}
  void updateCollective(uint32_t now){
   if(!collectiveInbox||!radioFree(now)||(meshClock&&!due(now,meshNextAt)))return;
+  if(confirmed.busy()||confirmed.hasTx(now)){
+   ConfirmedWire::Frame g2{};
+   if(!confirmed.take(now,g2))return;
+   uint8_t bytes[ConfirmedWire::size];NimBLEAdvertisementData data;
+   if(!ConfirmedWire::encode(g2,bytes,sizeof(bytes),Profile::collectiveKey)||!data.setManufacturerData(std::string(reinterpret_cast<const char*>(bytes),sizeof(bytes))))return;
+   groupAdvertised=false;if(!publishBLE(data,false,true))return;
+   meshOnAir=true;meshClock=true;
+   const uint32_t remaining=uint32_t(g2.remaining)*10;
+   meshHoldUntil=now+(remaining&&remaining<ConfirmedWire::holdMs?remaining:ConfirmedWire::holdMs);
+   meshNextAt=meshHoldUntil+ConfirmedWire::gapMs;
+   return;
+  }
   if(groupText.busy()){
    GroupTextWire::Frame t{};
    if(!groupText.take(now,t))return;
@@ -635,6 +674,8 @@ public:
    if(collectiveInbox){
     collective.begin(own);textInbox=xQueueCreate(48,sizeof(GroupTextEvent));
     if(textInbox)groupText.begin(own);else Serial.println("[GROUP TEXT] queue unavailable");
+    confirmedInbox=xQueueCreate(64,sizeof(ConfirmedEvent));
+    if(confirmedInbox)confirmed.begin(own);else Serial.println("[CONFIRMED] queue unavailable");
    }else Serial.println("[COLLECTIVE] queue unavailable");
   }
   if(groupsEnabled()){groupInbox=xQueueCreate(32,sizeof(GroupEvent));if(!groupInbox)Serial.println("[GROUP] queue unavailable; legacy-only");}
@@ -664,13 +705,14 @@ public:
  bool dialogueOrGroupBusy() const{return active()||group.busy();}
  bool collectiveBusy() const{
 #if PIXEL_USE_BLE
-  return collectiveInbox&&(collective.busy()||groupText.busy()||collectivePlaying);
+  return collectiveInbox&&(confirmed.busy()||collective.busy()||groupText.busy()||collectivePlaying);
 #else
   return false;
 #endif
  }
  unsigned collectiveCountdown(uint32_t now) const{
 #if PIXEL_USE_BLE
+  if(confirmed.busy()&&int32_t(confirmed.startAt()-now)>0)return unsigned((confirmed.startAt()-now+999)/1000);
   if(textInbox&&groupText.busy()&&int32_t(groupText.startAt()-now)>0)return unsigned((groupText.startAt()-now+999)/1000);
   if(collectiveInbox&&collective.busy()&&int32_t(collective.startAt()-now)>0)
    return unsigned((collective.startAt()-now+999)/1000);
@@ -681,6 +723,22 @@ public:
  }
  const char* collectiveTitle() const{
   #if PIXEL_USE_BLE
+  if(confirmed.busy()){
+   if(confirmed.phase()==Confirmed::Preparing){
+    switch(Profile::language){
+     case Language::Russian:return "Ожидание готовности";
+     case Language::Spanish:return "Preparando grupo";
+     case Language::Kazakh:return "Топ дайындалуда";
+     default:return "Group preparing";
+    }
+   }
+   switch(Profile::language){
+    case Language::Russian:return "Группа готова";
+    case Language::Spanish:return "Grupo listo";
+    case Language::Kazakh:return "Топ дайын";
+    default:return "Group committed";
+   }
+  }
   if(textInbox&&groupText.busy()){
    switch(Profile::language){
     case Language::Russian:return "Общий текст";
@@ -702,6 +760,22 @@ public:
  }
  bool reserved() const{return dialogueOrGroupBusy()||collectiveBusy();}
  // Called exclusively for an authenticated, decoded GATT command in loop().
+ uint8_t startConfirmed(const RemoteWire::Command& c,uint32_t now){
+#if PIXEL_USE_BLE
+  if(!confirmedInbox)return RemoteWire::Unsupported;
+  if(!remoteSession(handledEpoch,remoteHandle.load())||Power::thermal==Power::Thermal::Hot)return RemoteWire::Unavailable;
+  if(collectiveBusy()||confirmed.hasTx(now))return RemoteWire::Busy;
+  uint8_t members[48][6];unsigned n=0;
+  for(const auto& p:peers)if(p.used&&(p.direct||p.mesh)){memcpy(members[n++],p.mac,6);}
+  uint32_t id=++serialId;if(!id)id=++serialId;
+  if(!confirmed.start(c,id,now,members,n))return RemoteWire::Invalid;
+  preemptSocialForCollective(now);refreshRemoteInfo();
+  Serial.printf("[CONFIRMED] started id=%lu required=%u\n",(unsigned long)id,n);
+  return RemoteWire::Applied;
+#else
+  (void)c;(void)now;return RemoteWire::Unsupported;
+#endif
+ }
  uint8_t startCollective(uint8_t action,uint32_t now){
 #if PIXEL_USE_BLE
   if(!collectiveInbox)return RemoteWire::Unsupported;
@@ -733,7 +807,12 @@ public:
  }
  bool takeCollectiveText(uint32_t now,bool idle,RemoteWire::Command& c){
 #if PIXEL_USE_BLE
-  if(textInbox&&groupText.launch(now,idle&&!dialogueOrGroupBusy()&&!message(now),c)){
+  const bool available=idle&&!dialogueOrGroupBusy()&&!message(now);
+  if(confirmed.launch(now,available,RemoteWire::Mood,c)){
+   collectivePlaying=true;collectiveReleaseAt=now+uint32_t(c.duration)*1000+1000;
+   return true;
+  }
+  if(confirmed.launch(now,available,RemoteWire::Text,c)||(textInbox&&groupText.launch(now,available,c))){
    char text[RemoteWire::maxGroupText+1]{};
    memcpy(text,c.payload,c.length);
    collectivePlaying=true;collectiveReleaseAt=now+Screen::readingTime(text,c.duration?uint32_t(c.duration)*1000:10000,true)+1000;
@@ -747,6 +826,11 @@ public:
  }
  Action::Intent takeCollectiveActivity(uint32_t now,bool idle){
 #if PIXEL_USE_BLE
+  RemoteWire::Command g2{};
+  if(confirmed.launch(now,idle&&!dialogueOrGroupBusy()&&!message(now),RemoteWire::Action,g2)){
+   Action::Intent intent{};intent.kind=static_cast<Action::Kind>(g2.payload[0]);intent.origin=Action::Origin::Collective;intent.transaction=g2.id;
+   memcpy(intent.peer,confirmed.leader(),6);collectivePlaying=true;collectiveReleaseAt=now+Action::lifetime(intent.kind)+1000;return intent;
+  }
   CollectiveWire::Frame f{};
   if(collectiveInbox&&collective.launch(now,idle&&!dialogueOrGroupBusy()&&!message(now),f)){
    Action::Intent intent{};intent.kind=static_cast<Action::Kind>(f.action);intent.origin=Action::Origin::Collective;intent.transaction=f.id;
@@ -854,8 +938,8 @@ public:
    uint32_t elapsed=p.seen-p.accounted;
    if(elapsed>=1000){memory.duration(p.mac,elapsed/1000);p.accounted+=(elapsed/1000)*1000;}
    // A short priority burst temporarily displaces heartbeat advertisements.
-   if(p.direct&&now-p.directSeen>=timeout+(collectiveBusy()?25000u:0u))p.direct=false;
-   if(p.mesh&&now-p.meshSeen>=Mesh::remoteTimeout+(collectiveBusy()?25000u:0u))p.mesh=false;
+   if(p.direct&&now-p.directSeen>=timeout+(collectiveBusy()?70000u:0u))p.direct=false;
+   if(p.mesh&&now-p.meshSeen>=Mesh::remoteTimeout+(collectiveBusy()?70000u:0u))p.mesh=false;
    if(!p.direct&&!p.mesh){p.used=false;if(!busy&&!active()&&!collectiveBusy()&&!message(now))presence(history.pick(301,20),p.mac,now);}
   }
   memory.update(now);

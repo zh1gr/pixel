@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 zh1gr — PIXEL; https://github.com/zh1gr/pix
-// GPLv3 §7(b) attribution: see pixel/README.md and LICENSE.
+// GPLv3 §7(b) attribution: see project README.md and LICENSE.
 #pragma once
 
 #include <stdint.h>

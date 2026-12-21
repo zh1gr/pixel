@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 zh1gr — PIXEL; https://github.com/zh1gr/pix
-// GPLv3 §7(b) attribution: see pixel/README.md and LICENSE.
+// GPLv3 §7(b) attribution: see project README.md and LICENSE.
 #pragma once
 
 #include <Arduino.h>
@@ -10,7 +10,7 @@
 #include <esp32-hal-rgb-led.h>
 
 // Personal settings: see Profile::name, language, appMode below.
-namespace Firmware { constexpr char version[]="0.6.5.8"; constexpr uint8_t major=0,minor=6,patch=5,build=8; }
+namespace Firmware { constexpr char version[]="0.6.6.0"; constexpr uint8_t major=0,minor=6,patch=6,build=0; }
 // 0 = monochrome (C3 production); 1 = older yellow/blue OLED.
 #ifndef PIXEL_PANEL_YELLOW_BLUE
 #define PIXEL_PANEL_YELLOW_BLUE 0

@@ -459,6 +459,78 @@ int main(){
   assert(b.event().id==99);b.cancel(201);assert(!b.receive(fa,202,202));
   std::cout<<"PASS: group text 48-byte UTF-8, 4-node chain, selective loss, rollover, missing fragment cancellation, MAC, conflict, replay\n";
  }
+ // Confirmed group: no source/participant launch before COMMIT; known missing
+ // participant cancels the group; loss after COMMIT is reported separately.
+ {
+  auto model=[&](unsigned n,bool dense,uint8_t op,bool missing,bool loseCommit,bool selectiveLoss,bool wrap){
+   constexpr unsigned max=25;
+   Confirmed::Session g[max];uint8_t mac[max][6]{},members[max][6]{};unsigned count=0;
+   uint32_t nextTx[max]{},launched[max]{};unsigned frames=0;
+   for(unsigned i=0;i<n;++i){mac[i][0]=1;mac[i][5]=uint8_t(i+1);g[i].begin(mac[i]);if(i)memcpy(members[count++],mac[i],6);}
+   RemoteWire::Command c{};c.id=17;c.op=op;c.ttl=30;
+   if(op==RemoteWire::ConfirmedText){c.duration=20;const char* s="С Новым годом! Merry Christmas!";c.length=strlen(s);memcpy(c.payload,s,c.length);while(c.length<48)c.payload[c.length++]='!';}
+   else {c.length=1;c.payload[0]=op==RemoteWire::ConfirmedMood?8:2;c.duration=op==RemoteWire::ConfirmedMood?10:0;}
+   const uint32_t base=wrap?UINT32_MAX-9000:100;
+   assert(g[0].start(c,0xaabb1234,base,members,count));
+   assert(g[0].report(base).expected==count);
+   struct Air{ConfirmedWire::Frame f;unsigned dest,at;};std::vector<Air> air;
+   for(unsigned t=0;t<80000;t+=50){
+    uint32_t now=base+t;
+    for(auto it=air.begin();it!=air.end();){
+     if(it->at>t){++it;continue;}
+     auto dest=it->dest;g[dest].receive(it->f,now+dest*17,base+it->at+dest*17,!(missing&&dest==n-1));it=air.erase(it);
+    }
+    for(unsigned i=0;i<n;++i){
+     uint32_t local=now+i*17;
+     g[i].tick(local);
+     if(t>=nextTx[i]){
+      ConfirmedWire::Frame f{};
+      if(g[i].take(local,f)){
+       uint8_t b[28];ConfirmedWire::Frame d{};assert(ConfirmedWire::encode(f,b,sizeof(b),testKey)&&ConfirmedWire::decode(b,sizeof(b),d,testKey));
+       CollectiveWire::Frame old{};GroupTextWire::Frame oldText{};MeshWire::Frame mesh{};Protocol::Frame direct{};
+       assert(!CollectiveWire::decode(b,28,old,testKey)&&!GroupTextWire::decode(b,28,oldText,testKey)&&!MeshWire::decode(b,28,mesh)&&!Protocol::decodeBLE(b,28,direct));
+       b[19]^=1;assert(!ConfirmedWire::decode(b,28,d,testKey));
+       nextTx[i]=t+ConfirmedWire::holdMs+ConfirmedWire::gapMs;
+       for(unsigned j=0;j<n;++j)if(i!=j&&(dense||i+1==j||j+1==i)){
+        if(loseCommit&&j==n-1&&f.type==ConfirmedWire::Commit)continue;
+        if(selectiveLoss&&++frames%9==0)continue;
+        air.push_back({f,j,t+50});
+       }
+      }
+     }
+     RemoteWire::Command out{};
+     uint8_t localOp=op==RemoteWire::ConfirmedAction?RemoteWire::Action:op==RemoteWire::ConfirmedText?RemoteWire::Text:RemoteWire::Mood;
+     if(g[i].launch(local,true,localOp,out)){
+      assert(!launched[i]&&out.op==localOp&&out.length==c.length&&out.duration==c.duration&&!memcmp(out.payload,c.payload,c.length));
+      launched[i]=t;assert(g[0].report(local).ready==count);
+     }
+    }
+   }
+   auto r=g[0].report(base+80000);
+   if(missing){assert(r.phase==Confirmed::Aborted&&r.ready<count);for(unsigned i=0;i<n;++i)assert(!launched[i]);}
+   else{
+    assert(r.phase==Confirmed::Started&&r.ready==count);
+    if(loseCommit)assert(r.acked<count);else assert(r.acked==count);
+    uint32_t first=UINT32_MAX,last=0;
+    for(unsigned i=0;i<n;++i){if(loseCommit&&i==n-1){assert(!launched[i]);continue;}assert(launched[i]);first=std::min(first,launched[i]);last=std::max(last,launched[i]);}
+    assert(last-first<=1500);
+   }
+   std::cout<<"PASS: confirmed "<<n<<" nodes op="<<unsigned(op)<<" ready="<<unsigned(r.ready)<<"/"<<count<<" ack="<<unsigned(r.acked)<<" phase="<<unsigned(r.phase)<<"\n";
+  };
+  model(4,false,RemoteWire::ConfirmedAction,false,false,false,false);
+  model(4,false,RemoteWire::ConfirmedText,false,false,false,true);
+  model(4,false,RemoteWire::ConfirmedMood,false,false,true,false);
+  model(4,false,RemoteWire::ConfirmedAction,true,false,false,false);
+  model(4,false,RemoteWire::ConfirmedAction,false,true,false,false);
+  model(25,true,RemoteWire::ConfirmedAction,false,false,true,false);
+  {Confirmed::Session follower;uint8_t mac[6]={2};follower.begin(mac);
+   ConfirmedWire::Frame f{};f.sender[0]=1;f.id=42;f.count=1;f.tail=3;f.remaining=2000;f.data[0]=ConfirmedWire::AssetRef;
+   assert(follower.receive(f,100,100,true));
+   ConfirmedWire::Frame tx{};for(unsigned t=100;t<22000;t+=100)if(follower.take(t,tx))assert(tx.type!=ConfirmedWire::Ready);
+   RemoteWire::Command out{};assert(!follower.launch(20200,true,RemoteWire::Mood,out));
+  }
+
+ }
  std::cout<<"PASS: collective conflict convergence, lost first advertisement, late-start cancellation\n";
  std::cout<<"PASS: collective wire isolation, bounded repeated waves, short grace, replay window, hop countdown\n";
  std::cout<<"PASS: "<<cases<<" old/new byte-for-byte frames; all 16,777,216 type/ID combinations; 150 answer mappings; malformed frame checks\n";
