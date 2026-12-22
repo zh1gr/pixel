@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "releases": [
+    {
+      "version": "0.6.8.1",
+      "target": 3,
+      "panel": 0,
+      "size": 1369904,
+      "sha256": "34711bf2d6b49960987ffcad960b6c8daf21a0eca8358883cc95cbcff6907f99",
+      "path": "releases/0.6.8.1/pixel-c3-p0.bin",
+      "source": "091649e18b36d82e3587201f7ccc1bf2f10f5fd0"
+    },
+    {
+      "version": "0.6.8.1",
+      "target": 3,
+      "panel": 1,
+      "size": 1369904,
+      "sha256": "8246c7b19a650b9270a3cd102faf9dedf7ed1c2075fbaff397784f966b25fce1",
+      "path": "releases/0.6.8.1/pixel-c3-p1.bin",
+      "source": "091649e18b36d82e3587201f7ccc1bf2f10f5fd0"
+    }
+  ]
+}
