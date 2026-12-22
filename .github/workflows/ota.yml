@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           export VERSION="0.6.8.$BUILD"
           mkdir -p "dist/releases/$VERSION"
-          for chip in 3 6; do
+          for chip in 3; do
             for panel in 0 1; do
               out="$RUNNER_TEMP/build-c$chip-p$panel"
               arduino-cli compile --fqbn "esp32:esp32:esp32c$chip:FlashSize=4M,PartitionScheme=no_ota" \
