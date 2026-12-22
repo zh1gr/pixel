@@ -19,7 +19,8 @@ inline long random(long a,long b){return a+(b-a)/2;}
 inline void randomSeed(unsigned){}
 '''
 headers.update({
-"esp_system.h": "#pragma once\ninline unsigned esp_random(){static unsigned x=1234567;return ++x;} inline void esp_restart(){}\n",
+"esp_system.h": "#pragma once\ninline unsigned esp_random(){static unsigned x=1234567;return ++x;} inline void esp_restart(){} inline unsigned esp_reset_reason(){return 1;} inline unsigned esp_get_free_heap_size(){return 20000;} inline unsigned esp_get_minimum_free_heap_size(){return 19000;}\n",
+"esp_timer.h":"#pragma once\n#include <Arduino.h>\ninline long long esp_timer_get_time(){return (long long)fakeNow*1000;}\n",
 "WiFi.h": "#pragma once\nconstexpr int WIFI_OFF=0,WIFI_STA=1;struct WiFiStub{bool mode(int){return true;}void setAutoReconnect(bool){}void disconnect(){}};inline WiFiStub WiFi;\n",
 "esp_now.h": "#pragma once\n#include <stdint.h>\nstruct esp_now_recv_info_t {uint8_t src_addr[6];};",
 "freertos/FreeRTOS.h":"#pragma once\nconstexpr int pdTRUE=1;\n",
@@ -249,6 +250,21 @@ int main(){
   otaBootedOther=false;otaSelected=false;
  }
  std::cout<<"PASS: authenticated OTA callback, sequential status, verified image, disconnect before activation resumes network\n";
+ // Verify diagnostic extension and unchanged NVS layout with an independent memory fixture.
+ auto* diag=NimBLEService::chars["a7e10008-7c9d-46c8-b330-6a85734b5000"];
+ auto* info=NimBLEService::chars[RemoteWire::info];assert(diag&&diag->v.size()==80&&info&&info->v.size()==34&&info->v[33]==1);
+ assert(uint8_t(diag->v[0])==1&&uint8_t(diag->v[1])==Protocol::version);
+ Preferences::disk.erase("pixel-social/memory");
+ SocialMemory first;first.begin();uint8_t report[80]{};first.diagnostics(report);assert(!(report[3]&12));
+ first.meet(mac);first.dialog(mac,Protocol::answerFor(81));first.update(fakeNow,true);first.diagnostics(report);
+ assert((report[3]&7)==5&&report[27]==1&&Protocol::read32(report+40)==1&&Protocol::read32(report+48)==1);
+ uint32_t persisted=Protocol::read32(report+32);assert(Preferences::disk["pixel-social/memory"].size()==964);
+ SocialMemory restored;restored.begin();restored.diagnostics(report);
+ assert((report[3]&15)==13&&report[77]==1&&Protocol::read32(report+36)==persisted);
+ Preferences::failWrite=true;restored.duration(mac,10);restored.update(fakeNow,true);restored.diagnostics(report);
+ assert(report[3]&2);assert(Protocol::read32(report+32)==persisted&&Protocol::read32(report+52)==1);
+ Preferences::failWrite=false;
+ std::cout<<"PASS: diagnostic GATT, NVS save/restore checksum, failed write preserves durable snapshot\n";
  std::cout<<"PASS: production sketch compiles with simulated APIs; PN display; early answer before reading; G2 preempts dialogue, rejects delayed answer and launches once; other group acknowledgement and targeted offer interrupt waiting\n";
 }
 ''')

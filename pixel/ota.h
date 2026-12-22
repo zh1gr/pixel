@@ -125,7 +125,7 @@ constexpr uint8_t panel=0;
 #define PIXEL_OTA_PANEL "0"
 #endif
 // Print it on boot so the compiler keeps the exact hardware marker in the binary.
-constexpr char imageMarker[]="PIXEL-OTA/1/C" PIXEL_OTA_CHIP "/P" PIXEL_OTA_PANEL "/V0.6.8." PIXEL_STR(PIXEL_FW_BUILD);
+constexpr char imageMarker[]="PIXEL-OTA/1/C" PIXEL_OTA_CHIP "/P" PIXEL_OTA_PANEL "/V" PIXEL_FW_VERSION;
 class ESPDriver {
  const esp_partition_t* next_=nullptr;
  esp_ota_handle_t handle_=0;

@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       build:
-        description: "Last version component: 0.6.8.BUILD (0-255)"
+        description: "Last version component: 0.9.0.BUILD (0-255)"
         required: true
-        default: "1"
+        default: "0"
         type: string
       publish:
         description: "Publish built binaries to public ota branch (manual hardware test required)"
@@ -27,6 +27,8 @@ jobs:
       BUILD: ${{ inputs.build }}
     steps:
       - uses: actions/checkout@v4
+      - name: Verify frozen network contract
+        run: python3 tests/contract_test.py
       - uses: arduino/setup-arduino-cli@v2
       - name: Install pinned toolchain
         run: |
@@ -37,10 +39,10 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install esp32:esp32@3.3.12
           arduino-cli lib install 'NimBLE-Arduino@2.4.0' 'U8g2@2.36.19'
-      - name: Compile and validate every board and OLED variant
+      - name: Compile and validate both C3 OLED variants
         run: |
           set -euo pipefail
-          export VERSION="0.6.8.$BUILD"
+          export VERSION="0.9.0.$BUILD"
           mkdir -p "dist/releases/$VERSION"
           for chip in 3; do
             for panel in 0 1; do
@@ -82,7 +84,7 @@ jobs:
           printf 'PIXEL source: https://github.com/%s/tree/%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" > dist/SOURCE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: pixel-ota-0.6.8.${{ inputs.build }}
+          name: pixel-ota-0.9.0.${{ inputs.build }}
           path: dist/
           if-no-files-found: error
       - name: Publish immutable version files and manifest
@@ -125,6 +127,6 @@ jobs:
           git -C "$pub" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C "$pub" add manifest.json releases LICENSE README.md
           if ! git -C "$pub" diff --cached --quiet; then
-            git -C "$pub" commit -m "Publish PIXEL OTA 0.6.8.$BUILD"
+            git -C "$pub" commit -m "Publish PIXEL OTA 0.9.0.$BUILD"
             git -C "$pub" push origin HEAD:refs/heads/ota
           fi

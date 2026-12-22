@@ -12,6 +12,7 @@
 #include <esp_wifi.h>
 #include <esp_mac.h>
 #include <esp_system.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <cstring>
@@ -31,6 +32,10 @@ class SocialMemory {
  Preferences prefs;
  bool ready=false, dirty=false;
  uint32_t lastSave=0;
+ bool loaded=false,durable=false;
+ uint8_t savedKnown=0,bootKnown=0;
+ uint32_t savedHash=0,bootHash=0,savedDialogs=0,saveOK=0,saveFailed=0;
+ void snapshotSaved(){durable=true;savedKnown=count();savedHash=checksum();savedDialogs=dialogues();}
  static void add(uint32_t& v,uint32_t n){v=UINT32_MAX-v<n?UINT32_MAX:v+n;}
  Record* find(const uint8_t* mac){for(auto &r:data.records)if(r.meetings&&!memcmp(r.mac,mac,6))return &r;return nullptr;}
  // Existing v1 record layout and NVS key remain unchanged.
@@ -58,6 +63,7 @@ public:
   return hash;
  }
  void begin(){
+  data={};dirty=loaded=durable=false;savedKnown=bootKnown=0;savedHash=bootHash=savedDialogs=saveOK=saveFailed=0;
   data.version=1; ready=prefs.begin("pixel-social",false);
   const char* state=ready?"empty":"unavailable";
   if(ready){
@@ -67,6 +73,7 @@ public:
     else{data={};data.version=1;state="invalid";}
    }else if(size!=0)state="invalid-size";
   }
+  if(!strcmp(state,"restored")){loaded=true;snapshotSaved();bootHash=savedHash;bootKnown=savedKnown;}
   lastSave=millis();
   Serial.printf("[MEMORY] load=%s known=%u checksum=%08lX\n",state,count(),(unsigned long)checksum());
   for(const auto& r:data.records)if(r.meetings){
@@ -75,6 +82,14 @@ public:
   }
  }
  unsigned count() const {unsigned n=0;for(const auto &r:data.records)if(r.meetings)++n;return n;}
+ uint32_t dialogues() const {uint32_t n=0;for(const auto& r:data.records)if(r.meetings)add(n,r.dialogs);return n;}
+ void diagnostics(uint8_t* b) const {
+  b[3]=uint8_t((ready?1:0)|(dirty?2:0)|(durable?4:0)|(loaded?8:0));
+  b[26]=count();b[27]=savedKnown;b[77]=bootKnown;
+  Protocol::write32(b+28,checksum());Protocol::write32(b+32,savedHash);Protocol::write32(b+36,bootHash);
+  Protocol::write32(b+40,savedDialogs);Protocol::write32(b+44,dialogues());
+  Protocol::write32(b+48,saveOK);Protocol::write32(b+52,saveFailed);
+ }
  bool meet(const uint8_t* mac){
   auto* r=find(mac);bool familiar=r!=nullptr;
   if(!r)for(auto &v:data.records)if(!v.meetings){r=&v;memcpy(r->mac,mac,6);break;}
@@ -92,7 +107,7 @@ public:
  void duration(const uint8_t* mac,uint32_t seconds){if(seconds)if(auto* r=find(mac)){uint32_t before=r->seconds/3600;add(r->seconds,seconds);dirty=true;uint32_t hours=r->seconds/3600-before;if(hours)change(*r,int(hours>200?200:hours),"time together");}}
  void update(uint32_t now,bool force=false){
   if(!force&&now-lastSave<60000)return;lastSave=now;
-  if(ready&&dirty){if(prefs.putBytes("memory",&data,sizeof(data))==sizeof(data)){dirty=false;Serial.printf("[MEMORY] saved known=%u checksum=%08lX\n",count(),(unsigned long)checksum());}else Serial.println("[MEMORY] save failed");}
+  if(ready&&dirty){if(prefs.putBytes("memory",&data,sizeof(data))==sizeof(data)){dirty=false;snapshotSaved();add(saveOK,1);Serial.printf("[MEMORY] saved known=%u checksum=%08lX\n",count(),(unsigned long)checksum());}else{add(saveFailed,1);Serial.println("[MEMORY] save failed");}}
  }
 };
 
@@ -234,6 +249,8 @@ class Social {
  static inline NimBLECharacteristic* remoteReceipt=nullptr;
  NimBLEServer* remoteServer=nullptr;
  NimBLECharacteristic* remoteInfo=nullptr;
+ NimBLECharacteristic* remoteDiagnostics=nullptr;
+ uint32_t diagnosticBoot=0;
  NimBLECharacteristic* remoteProfile=nullptr;
  NimBLECharacteristic* remoteAsset=nullptr;
  struct OTAEvent {uint32_t epoch;uint16_t handle;uint8_t length;uint8_t bytes[PixelOTA::maxPacket];};
@@ -360,7 +377,7 @@ class Social {
   if(!remoteInfo)return;
   const uint8_t caps=remoteCaps(),total=uint8_t(count()),direct=uint8_t(directCount());
   remoteSnapshot.store(uint32_t(total)|(uint32_t(direct)<<8)|(uint32_t(caps)<<16));
-  uint8_t bytes[RemoteWire::groupAssetInfoSize+1]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
+  uint8_t bytes[RemoteWire::groupAssetInfoSize+2]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
   memcpy(bytes+5,own,6);bytes[11]=total;bytes[12]=direct;bytes[13]=caps;bytes[14]=uint8_t(Profile::language);
   bytes[15]=uint8_t(Power::thermal);
   if(confirmedInbox){
@@ -370,8 +387,25 @@ class Social {
   }
   if(remoteProfile)bytes[27]=1;
   if(remoteAsset&&Assets::ready){bytes[28]=RemoteWire::AssetWire::slots;bytes[29]=Assets::occupied();}
-  if(confirmedInbox){bytes[30]=ConfirmedWire::timingVersion;bytes[31]=assetMeshInbox&&remoteAsset&&Assets::ready?AssetMeshWire::version:0;bytes[32]=otaStatus&&otaInbox?1:0;remoteInfo->setValue(bytes,sizeof(bytes));}
+  if(confirmedInbox){bytes[30]=ConfirmedWire::timingVersion;bytes[31]=assetMeshInbox&&remoteAsset&&Assets::ready?AssetMeshWire::version:0;bytes[32]=otaStatus&&otaInbox?1:0;bytes[33]=remoteDiagnostics?1:0;remoteInfo->setValue(bytes,sizeof(bytes));}
   else remoteInfo->setValue(bytes,remoteAsset&&Assets::ready?RemoteWire::assetInfoSize:remoteProfile?RemoteWire::profileInfoSize:RemoteWire::infoSize);
+ }
+ // Read-only, authenticated diagnostic extension; no radio or NVS writes.
+ void refreshRemoteDiagnostics(){
+  if(!remoteDiagnostics)return;
+  uint8_t b[80]{1,Protocol::version,uint8_t(esp_reset_reason())};
+  memory.diagnostics(b);
+  auto temperature=[&](float c,uint8_t flag,uint8_t offset){
+   if(isfinite(c)&&c>=-40&&c<=125){b[3]|=flag;Protocol::write16(b+offset,uint16_t(int16_t(lroundf(c*10))));}
+  };
+  temperature(Power::dieC,16,20);temperature(Power::peakDieC,32,22);
+  if(Profile::profileReady)b[3]|=64;if(Assets::ready)b[3]|=128;
+  Protocol::write32(b+4,diagnosticBoot);Protocol::write32(b+8,uint32_t(esp_timer_get_time()/1000000ULL));
+  Protocol::write32(b+12,esp_get_free_heap_size());Protocol::write32(b+16,esp_get_minimum_free_heap_size());
+  b[24]=count();b[25]=directCount();b[76]=uint8_t(Power::thermal);b[78]=ota.phase();
+  Protocol::write32(b+56,completed);Protocol::write32(b+60,lost);Protocol::write32(b+64,tx);
+  Protocol::write32(b+68,rx);Protocol::write32(b+72,meshRelay);
+  remoteDiagnostics->setValue(b,sizeof(b));
  }
  void refreshRemoteProfile(){
   if(!remoteProfile)return;
@@ -398,9 +432,12 @@ class Social {
   auto* service=remoteServer->createService(RemoteWire::service);if(!service)return false;
   auto* cmd=service->createCharacteristic(RemoteWire::command,NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_ENC|NIMBLE_PROPERTY::WRITE_AUTHEN,RemoteWire::maxSize);
   remoteReceipt=service->createCharacteristic(RemoteWire::receipt,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN|NIMBLE_PROPERTY::NOTIFY,RemoteWire::receiptSize);
-  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::groupAssetInfoSize+1);
+  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::groupAssetInfoSize+2);
   remoteProfile=service->createCharacteristic(RemoteWire::profile,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::ProfileWire::maxSize);
   if(Assets::ready)remoteAsset=service->createCharacteristic(RemoteWire::asset,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::AssetWire::pageSize);
+  remoteDiagnostics=service->createCharacteristic("a7e10008-7c9d-46c8-b330-6a85734b5000",NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,80);
+  if(remoteDiagnostics)remoteDiagnostics->setCallbacks(&remoteCharacteristicCallbacks);
+  diagnosticBoot=esp_random();if(!diagnosticBoot)diagnosticBoot=1;
   if(!cmd||!remoteReceipt||!remoteInfo)return false;
   cmd->setCallbacks(&remoteCharacteristicCallbacks);
   remoteReceipt->setCallbacks(&remoteCharacteristicCallbacks);
@@ -416,7 +453,7 @@ class Social {
    else otaStatus=nullptr;
   }
   if(!remoteServer->start())return false; // NimBLE-Arduino 2.4+
-  remoteAvailable=true;refreshRemoteInfo();refreshRemoteProfile();refreshAssetPage(0,0);
+  remoteAvailable=true;refreshRemoteInfo();refreshRemoteDiagnostics();refreshRemoteProfile();refreshAssetPage(0,0);
   uint8_t initial[RemoteWire::receiptSize];RemoteWire::encodeReceipt({},initial,0,0,remoteCaps());remoteReceipt->setValue(initial,sizeof(initial));
   nextRemoteAt=millis()+random(1800,4501);
   Serial.printf("[REMOTE] GATT ready name=%s (PIN on OLED only)\n",remoteName);
@@ -508,7 +545,7 @@ class Social {
   }
   tickOTA(now,epoch,handle);
   Assets::upload.expire(now);
-  if(now-infoAt>=1000){infoAt=now;refreshRemoteInfo();}
+  if(now-infoAt>=1000){infoAt=now;refreshRemoteInfo();if(remoteAuthorized.load())refreshRemoteDiagnostics();}
   RemoteEvent event{};
   for(unsigned i=0;i<8&&xQueueReceive(remoteInbox,&event,0)==pdTRUE;++i){
    if(!remoteSession(event.epoch,event.handle)||event.epoch!=handledEpoch)continue;
@@ -911,7 +948,11 @@ public:
   esp_now_peer_info_t broadcast{};memset(broadcast.peer_addr,0xff,6);broadcast.channel=channel;broadcast.ifidx=WIFI_IF_STA;
   if(esp_now_add_peer(&broadcast)!=ESP_OK || esp_now_register_recv_cb(receive)!=ESP_OK) return false;
 #endif
-  memory.begin();serialId=esp_random();nextSend=millis()+random(100,1000);nextTalk=millis()+random(10000,20001);group.begin(own);nextGroup=millis()+(Profile::groupTestActive?random(2500,6001):random(30000,60001));ready=true;return true;
+  memory.begin();
+#if PIXEL_USE_BLE
+  refreshRemoteDiagnostics();
+#endif
+  serialId=esp_random();nextSend=millis()+random(100,1000);nextTalk=millis()+random(10000,20001);group.begin(own);nextGroup=millis()+(Profile::groupTestActive?random(2500,6001):random(30000,60001));ready=true;return true;
  }
  bool dialogueOrGroupBusy() const{return active()||group.busy();}
  bool collectiveBusy() const{

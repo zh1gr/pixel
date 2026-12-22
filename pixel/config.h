@@ -17,7 +17,8 @@
 #endif
 #define PIXEL_STR_INNER(x) #x
 #define PIXEL_STR(x) PIXEL_STR_INNER(x)
-namespace Firmware { constexpr char version[]="0.6.8." PIXEL_STR(PIXEL_FW_BUILD); constexpr uint8_t major=0,minor=6,patch=8,build=PIXEL_FW_BUILD; }
+#define PIXEL_FW_VERSION "0.9.0." PIXEL_STR(PIXEL_FW_BUILD)
+namespace Firmware { constexpr char version[]=PIXEL_FW_VERSION; constexpr uint8_t major=0,minor=9,patch=0,build=PIXEL_FW_BUILD; }
 static_assert(PIXEL_FW_BUILD>=0&&PIXEL_FW_BUILD<=255,"Firmware build must fit byte");
 // 0 = monochrome (C3 production); 1 = older yellow/blue OLED.
 #ifndef PIXEL_PANEL_YELLOW_BLUE
@@ -240,13 +241,14 @@ inline void radio() {
 constexpr float warmC=65, hotC=75, recoverC=60, hotRecoverC=68;
 enum class Thermal { Normal, Warm, Hot };
 inline Thermal thermal=Thermal::Normal;
-inline float dieC=NAN;
+inline float dieC=NAN,peakDieC=NAN;
 inline void sample(uint32_t now) {
   static uint32_t last=0;
   if(now-last<2000)return;
   last=now;
   dieC=temperatureRead();
   if(!isfinite(dieC) || dieC < -40 || dieC > 125)return;
+  if(!isfinite(peakDieC)||dieC>peakDieC)peakDieC=dieC;
   if(dieC>=hotC)thermal=Thermal::Hot;
   else if(thermal==Thermal::Hot){if(dieC<=hotRecoverC)thermal=Thermal::Warm;}
   else if(dieC>=warmC)thermal=Thermal::Warm;
