@@ -94,21 +94,50 @@ void processRemote(uint32_t now){
  else social.finishRemoteCommand(Unsupported);
 }
 
+// Arduino's rollback hook is only used in a core built with rollback support.
+// Delay validation until the PIXEL services have had time to initialize.
+#if defined(CONFIG_APP_ROLLBACK_ENABLE)
+extern "C" bool verifyRollbackLater(){return true;}
+#endif
+bool otaStartupOK=false;uint32_t otaStartupAt=0;
 void setup(){
  Serial.begin(115200);
  Serial.printf("[PIXEL] v%s | Protocol: %u | OLED: %s\n",Firmware::version,(unsigned)Protocol::version,DisplayLayout::adaptive?"monochrome adaptive":"yellow-blue fixed");
  Power::begin();randomSeed(esp_random());
- if(!Profile::begin())Serial.println("Personality init failed; using default");
+ const bool profileOK=Profile::begin();if(!profileOK)Serial.println("Personality init failed; using default");
  Assets::begin();
  Screen::begin();
  uint32_t now=millis();
  layout.begin(now);animation.begin(now);behavior.profileChanged(now);app.begin(now);activityScheduler.begin(now);
- if(!social.begin())Serial.println("Radio init failed");
+ const bool radioOK=social.begin();if(!radioOK)Serial.println("Radio init failed");
+ otaStartupOK=profileOK&&Assets::ready&&radioOK&&social.otaReady();otaStartupAt=millis();
+ Serial.printf("[OTA] %s\n",PixelOTA::imageMarker);
 }
 void loop(){
  uint32_t now=millis();
  Power::sample(now);
  remoteView.update(now);collectiveView.update(now);social.pollRemote(now);
+#if defined(CONFIG_APP_ROLLBACK_ENABLE)
+ static bool checked=false;
+ if(!checked&&now-otaStartupAt>=15000){
+  checked=true;esp_ota_img_states_t state;
+  if(esp_ota_get_state_partition(esp_ota_get_running_partition(),&state)==ESP_OK&&state==ESP_OTA_IMG_PENDING_VERIFY){
+   if(otaStartupOK)esp_ota_mark_app_valid_cancel_rollback();
+   else esp_ota_mark_app_invalid_rollback_and_reboot();
+  }
+ }
+#endif
+ if(social.otaBusy()){
+  activity.preemptForCollective();behavior.preemptForCollective(now);app.preemptForCollective(now);remoteView.clear();collectiveView.clear();
+  Power::updateRGB(now);
+  if(now-lastFrame>=250){
+   lastFrame=now;auto& d=Screen::oled;d.clearBuffer();d.setFont(u8g2_font_5x7_tf);
+   d.drawStr(12,25,social.otaPhase()==PixelOTA::Rebooting?"OTA: RESTART":social.otaPhase()==PixelOTA::Verified?"OTA: VERIFIED":"OTA: UPDATING");
+   unsigned pct=social.otaPercent();d.drawFrame(9,33,110,10);if(pct)d.drawBox(11,35,106*pct/100,6);
+   Screen::footer(social.id(),nullptr,social.count(),now);d.sendBuffer();
+  }
+  Power::idle();return;
+ }
  reportActivity(activity.update(now,false)); // retire completed activities, expire requests
  // Continue scanning, heartbeats and in-flight transactions during activities.
  // Only new dialogue presentation/initiative waits for the local actor.

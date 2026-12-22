@@ -12,7 +12,13 @@
 #include "protocol.h"
 
 // Personal settings: see Profile::name, language, appMode below.
-namespace Firmware { constexpr char version[]="0.6.7.4"; constexpr uint8_t major=0,minor=6,patch=7,build=4; }
+#ifndef PIXEL_FW_BUILD
+#define PIXEL_FW_BUILD 0
+#endif
+#define PIXEL_STR_INNER(x) #x
+#define PIXEL_STR(x) PIXEL_STR_INNER(x)
+namespace Firmware { constexpr char version[]="0.6.8." PIXEL_STR(PIXEL_FW_BUILD); constexpr uint8_t major=0,minor=6,patch=8,build=PIXEL_FW_BUILD; }
+static_assert(PIXEL_FW_BUILD>=0&&PIXEL_FW_BUILD<=255,"Firmware build must fit byte");
 // 0 = monochrome (C3 production); 1 = older yellow/blue OLED.
 #ifndef PIXEL_PANEL_YELLOW_BLUE
 #define PIXEL_PANEL_YELLOW_BLUE 0

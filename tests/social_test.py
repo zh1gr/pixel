@@ -9,6 +9,7 @@ tree=ast.parse((root/"tests/profile_test.py").read_text())
 headers=next(ast.literal_eval(n.value) for n in ast.walk(tree) if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="headers" for t in n.targets))
 headers["Arduino.h"]=headers["Arduino.h"].replace("inline uint32_t millis(){return 123;}","inline uint32_t fakeNow=123; inline uint32_t millis(){return fakeNow;}")
 headers["Arduino.h"]=headers["Arduino.h"].replace("struct SerialMock {","struct SerialMock {void begin(int){} ")
+headers["Preferences.h"]=headers["Preferences.h"].replace("std::string space;","std::string space; void end(){}")
 headers["Arduino.h"]+='''
 #include <algorithm>
 using std::min;using std::max;
@@ -18,7 +19,7 @@ inline long random(long a,long b){return a+(b-a)/2;}
 inline void randomSeed(unsigned){}
 '''
 headers.update({
-"esp_system.h": "#pragma once\ninline unsigned esp_random(){static unsigned x=1234567;return ++x;}\n",
+"esp_system.h": "#pragma once\ninline unsigned esp_random(){static unsigned x=1234567;return ++x;} inline void esp_restart(){}\n",
 "WiFi.h": "#pragma once\nconstexpr int WIFI_OFF=0,WIFI_STA=1;struct WiFiStub{bool mode(int){return true;}void setAutoReconnect(bool){}void disconnect(){}};inline WiFiStub WiFi;\n",
 "esp_now.h": "#pragma once\n#include <stdint.h>\nstruct esp_now_recv_info_t {uint8_t src_addr[6];};",
 "freertos/FreeRTOS.h":"#pragma once\nconstexpr int pdTRUE=1;\n",
@@ -42,7 +43,7 @@ constexpr int u8g2_font_5x7_tf=0,u8g2_font_unifont_t_cyrillic=1,u8g2_font_unifon
 struct U8G2_SSD1306_128X64_NONAME_F_HW_I2C{
  template<class...T> U8G2_SSD1306_128X64_NONAME_F_HW_I2C(T...){}
  #define MOCK(name) template<class...T> void name(T...){}
- MOCK(begin) MOCK(clearBuffer) MOCK(drawBox) MOCK(drawRBox) MOCK(drawCircle) MOCK(drawDisc) MOCK(drawEllipse) MOCK(drawTriangle) MOCK(drawHLine) MOCK(drawVLine) MOCK(drawLine) MOCK(drawPixel) MOCK(drawStr) MOCK(drawUTF8) MOCK(setDrawColor) MOCK(setBusClock) MOCK(setClipWindow) MOCK(setContrast) MOCK(setFont) MOCK(setI2CAddress) MOCK(setMaxClipWindow) MOCK(setPowerSave) MOCK(sendBuffer)
+ MOCK(begin) MOCK(clearBuffer) MOCK(drawFrame) MOCK(drawBox) MOCK(drawRBox) MOCK(drawCircle) MOCK(drawDisc) MOCK(drawEllipse) MOCK(drawTriangle) MOCK(drawHLine) MOCK(drawVLine) MOCK(drawLine) MOCK(drawPixel) MOCK(drawStr) MOCK(drawUTF8) MOCK(setDrawColor) MOCK(setBusClock) MOCK(setClipWindow) MOCK(setContrast) MOCK(setFont) MOCK(setI2CAddress) MOCK(setMaxClipWindow) MOCK(setPowerSave) MOCK(sendBuffer)
  #undef MOCK
  int getUTF8Width(const char* s){unsigned n=0;for(;*s;s++)if(((unsigned char)*s&0xc0)!=0x80)++n;return n*7;}
 };
@@ -50,17 +51,18 @@ struct U8G2_SSD1306_128X64_NONAME_F_HW_I2C{
 "NimBLEDevice.h":r'''
 #pragma once
 #include <string>
+#include <map>
 #include <vector>
 #include <stdint.h>
 constexpr int BLE_HS_IO_DISPLAY_ONLY=1,BLE_GAP_CONN_MODE_UND=1,BLE_GAP_CONN_MODE_NON=0,BLE_GAP_DISC_MODE_GEN=1,BLE_GAP_DISC_MODE_NON=0;
 namespace NIMBLE_PROPERTY {enum{WRITE=1,WRITE_ENC=2,WRITE_AUTHEN=4,READ=8,READ_ENC=16,READ_AUTHEN=32,NOTIFY=64};}
-struct NimBLEConnInfo{bool isEncrypted(){return true;}bool isAuthenticated(){return true;}bool isBonded(){return false;}int getSecKeySize(){return 16;}uint16_t getConnHandle(){return 1;}};
+struct NimBLEConnInfo{bool encrypted=true;bool isEncrypted(){return encrypted;}bool isAuthenticated(){return true;}bool isBonded(){return false;}int getSecKeySize(){return 16;}uint16_t getConnHandle(){return 1;}};
 struct NimBLEServer;struct NimBLECharacteristic;
 struct NimBLEServerCallbacks{virtual void onConnect(NimBLEServer*,NimBLEConnInfo&){} virtual uint32_t onPassKeyDisplay(){return 0;}virtual void onAuthenticationComplete(NimBLEConnInfo&){}virtual void onDisconnect(NimBLEServer*,NimBLEConnInfo&,int){}};
 struct NimBLECharacteristicCallbacks{virtual void onRead(NimBLECharacteristic*,NimBLEConnInfo&){}virtual void onWrite(NimBLECharacteristic*,NimBLEConnInfo&){}};
-struct NimBLECharacteristic{std::string v;void setValue(const uint8_t* b,unsigned n){v.assign((const char*)b,n);}void notify(const uint8_t*,unsigned,uint16_t){}void setCallbacks(NimBLECharacteristicCallbacks*){}std::string getValue(){return v;}};
-struct NimBLEService{NimBLECharacteristic* createCharacteristic(const char*,int,int){return new NimBLECharacteristic;}};
-struct NimBLEServer{void disconnect(uint16_t){}void setCallbacks(NimBLEServerCallbacks*,bool){}void advertiseOnDisconnect(bool){}NimBLEService* createService(const char*){return new NimBLEService;}bool start(){return true;}};
+struct NimBLECharacteristic{NimBLECharacteristicCallbacks* cb=nullptr;std::string v;void setValue(const uint8_t* b,unsigned n){v.assign((const char*)b,n);}void notify(const uint8_t*,unsigned,uint16_t){}void setCallbacks(NimBLECharacteristicCallbacks* c){cb=c;}std::string getValue(){return v;}};
+struct NimBLEService{static inline std::map<std::string,NimBLECharacteristic*> chars;NimBLECharacteristic* createCharacteristic(const char* id,int,int){return chars[id]=new NimBLECharacteristic;}};
+struct NimBLEServer{NimBLEServerCallbacks* cb=nullptr;void disconnect(uint16_t){}void setCallbacks(NimBLEServerCallbacks* c,bool){cb=c;}void advertiseOnDisconnect(bool){}NimBLEService* createService(const char*){return new NimBLEService;}bool start(){return true;}};
 struct NimBLEAdvertisementData{std::string data;bool setManufacturerData(const std::string& s){data=s;return true;}bool setFlags(int){return true;}bool addServiceUUID(const char*){return true;}bool setName(const char*){return true;}};
 struct NimBLEAdvertising{
  NimBLEAdvertisementData value;bool active=false;std::vector<std::string> log;
@@ -70,7 +72,7 @@ struct NimBLEAdvertising{
 };
 struct NimBLEAdvertisedDevice{std::string data;bool haveManufacturerData()const{return !data.empty();}std::string getManufacturerData()const{return data;}};
 struct NimBLEScanCallbacks{virtual void onResult(const NimBLEAdvertisedDevice*){}};
-struct NimBLEScan{NimBLEScanCallbacks* callbacks=nullptr;bool scanning=false;void setActiveScan(bool){}void setInterval(int){}void setWindow(int){}void setScanCallbacks(NimBLEScanCallbacks* cb,bool){callbacks=cb;}void setMaxResults(int){}bool start(int,bool,bool){scanning=true;return true;}bool isScanning(){return scanning;}void emit(const uint8_t* p,unsigned n){NimBLEAdvertisedDevice d{std::string((const char*)p,n)};callbacks->onResult(&d);}};
+struct NimBLEScan{NimBLEScanCallbacks* callbacks=nullptr;bool scanning=false;void setActiveScan(bool){}void setInterval(int){}void setWindow(int){}void setScanCallbacks(NimBLEScanCallbacks* cb,bool){callbacks=cb;}void setMaxResults(int){}bool start(int,bool,bool){scanning=true;return true;}void stop(){scanning=false;}bool isScanning(){return scanning;}void emit(const uint8_t* p,unsigned n){NimBLEAdvertisedDevice d{std::string((const char*)p,n)};callbacks->onResult(&d);}};
 struct NimBLEDevice{
  static inline NimBLEAdvertising adv;static inline NimBLEScan scan;static inline NimBLEServer server;
  static void init(const char*){}static void setPower(int){}static void setSecurityPasskey(unsigned){}static void setSecurityAuth(bool,bool,bool){}static void setSecurityIOCap(int){}static void setMTU(int){}static void startSecurity(int){}
@@ -78,6 +80,35 @@ struct NimBLEDevice{
 };
 '''
 })
+headers["esp_ota_ops.h"]=r'''
+#pragma once
+#include <cstdint>
+#include <cstddef>
+constexpr int OTA_WITH_SEQUENTIAL_WRITES=-1;
+struct esp_partition_t{uint32_t address,size;};
+using esp_ota_handle_t=uint32_t;
+inline esp_partition_t first{0x10000,0x1f0000},second{0x200000,0x1f0000};
+inline bool otaWriting=false,otaSelected=false,otaBootedOther=false;
+inline const esp_partition_t* esp_ota_get_running_partition(){return otaBootedOther?&second:&first;}
+inline const esp_partition_t* esp_ota_get_boot_partition(){return otaSelected?&second:&first;}
+inline const esp_partition_t* esp_ota_get_next_update_partition(void*){return otaBootedOther?&first:&second;}
+inline int esp_ota_begin(const esp_partition_t*,size_t,esp_ota_handle_t* h){otaWriting=true;*h=1;return ESP_OK;}
+inline int esp_ota_write(esp_ota_handle_t,const void*,size_t){return otaWriting?ESP_OK:-1;}
+inline int esp_ota_abort(esp_ota_handle_t){otaWriting=false;return ESP_OK;}
+inline int esp_ota_end(esp_ota_handle_t){otaWriting=false;return ESP_OK;}
+inline int esp_ota_set_boot_partition(const esp_partition_t* p){otaSelected=p->address==second.address;return ESP_OK;}
+'''
+headers["mbedtls/sha256.h"]=r'''
+#pragma once
+#include <cstddef>
+#include <cstring>
+struct mbedtls_sha256_context{};
+inline void mbedtls_sha256_init(mbedtls_sha256_context*){}
+inline int mbedtls_sha256_starts(mbedtls_sha256_context*,int){return 0;}
+inline int mbedtls_sha256_update(mbedtls_sha256_context*,const unsigned char*,size_t){return 0;}
+inline int mbedtls_sha256_finish(mbedtls_sha256_context*,unsigned char* b){memset(b,1,32);return 0;}
+inline void mbedtls_sha256_free(mbedtls_sha256_context*){}
+'''
 with TemporaryDirectory(prefix="pixel-social-") as td:
  d=Path(td)
  for name,body in headers.items():
@@ -189,6 +220,35 @@ int main(){
  }
  assert(fired==1&&leaderFired&&leader.report(fakeNow).acked==1);
  std::cout<<"PASS: complete custom drawing radio to display path in sketch\n";
+ // GATT OTA is separate and only authenticated writes enter the main loop.
+ NimBLEConnInfo conn;
+ auto* sv=NimBLEDevice::getServer();assert(sv->cb);
+ sv->cb->onConnect(sv,conn);sv->cb->onAuthenticationComplete(conn);
+ social.pollRemote(fakeNow);
+ auto* input=NimBLEService::chars["a7e10006-7c9d-46c8-b330-6a85734b5000"];
+ auto* status=NimBLEService::chars["a7e10007-7c9d-46c8-b330-6a85734b5000"];
+ assert(input&&status&&input->cb);
+ auto tx=[&](const uint8_t* b,size_t n){input->setValue(b,n);input->cb->onWrite(input,conn);social.pollRemote(++fakeNow);};
+ uint8_t begin[44]{1,1};PixelOTA::write32(begin+2,123);PixelOTA::write32(begin+6,288);begin[10]=3;begin[11]=0;memset(begin+12,1,32);
+ conn.encrypted=false;tx(begin,44);assert(!social.otaBusy());conn.encrypted=true;
+ tx(begin,44);assert(social.otaBusy()&&otaWriting&&!NimBLEDevice::scan.isScanning());
+ uint8_t image[288]{};image[0]=0xe9;image[1]=1;image[12]=5;memcpy(image+90,PixelOTA::imageMarker,strlen(PixelOTA::imageMarker));
+ for(unsigned off=0;off<sizeof(image);off+=96){uint8_t packet[106]{1,2};PixelOTA::write32(packet+2,123);PixelOTA::write32(packet+6,off);memcpy(packet+10,image+off,96);tx(packet,106);}
+ assert(PixelOTA::read32((const uint8_t*)status->v.data()+8)==288);
+ uint8_t verify[6]{1,3};PixelOTA::write32(verify+2,123);tx(verify,6);assert(social.otaPhase()==PixelOTA::Verified&&!otaSelected);
+ // Disconnect before activation: working partition selected and scanning resumes.
+ sv->cb->onDisconnect(sv,conn,0);social.pollRemote(++fakeNow);
+ assert(!social.otaBusy()&&!otaSelected&&NimBLEDevice::scan.isScanning());
+ // Persistent rollback eligibility can only describe a successfully activated image.
+ {PixelOTA::ESPDriver driver;driver.initialize();assert(!(driver.flags()&2));
+  assert(driver.begin(288));assert(driver.write(image,288));uint8_t digest[32];assert(driver.digest(digest)&&driver.end());assert(driver.activate());
+  assert(otaSelected);otaBootedOther=true;PixelOTA::ESPDriver next;next.initialize();
+  assert(next.flags()&2);assert(next.rollback());assert(!otaSelected);
+  otaSelected=true;PixelOTA::ESPDriver again;again.initialize();assert(again.flags()&2);assert(again.begin(288));again.abort();
+  PixelOTA::ESPDriver afterCancel;afterCancel.initialize();assert(!(afterCancel.flags()&2)&&!afterCancel.rollback());
+  otaBootedOther=false;otaSelected=false;
+ }
+ std::cout<<"PASS: authenticated OTA callback, sequential status, verified image, disconnect before activation resumes network\n";
  std::cout<<"PASS: production sketch compiles with simulated APIs; PN display; early answer before reading; G2 preempts dialogue, rejects delayed answer and launches once; other group acknowledgement and targeted offer interrupt waiting\n";
 }
 ''')

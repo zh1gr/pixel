@@ -19,6 +19,7 @@
 #include <Preferences.h>
 #include "behavior.h"
 #include "protocol.h"
+#include "ota.h"
 
 // ── Persistent social memory ──
 
@@ -89,8 +90,8 @@ public:
   if(Protocol::isAnswer(answerId)){int tone=(answerId-Protocol::answerBase)%Protocol::answersPerQuestion;if(tone==0)change(*r,2+random(3),"positive dialog");else if(tone==2&&Action::invitation(Protocol::questionFor(answerId))==Action::Kind::None)change(*r,-1,"negative conversation");else Serial.println("[REL] neutral / declined invitation");}
  }}
  void duration(const uint8_t* mac,uint32_t seconds){if(seconds)if(auto* r=find(mac)){uint32_t before=r->seconds/3600;add(r->seconds,seconds);dirty=true;uint32_t hours=r->seconds/3600-before;if(hours)change(*r,int(hours>200?200:hours),"time together");}}
- void update(uint32_t now){
-  if(now-lastSave<60000)return;lastSave=now;
+ void update(uint32_t now,bool force=false){
+  if(!force&&now-lastSave<60000)return;lastSave=now;
   if(ready&&dirty){if(prefs.putBytes("memory",&data,sizeof(data))==sizeof(data)){dirty=false;Serial.printf("[MEMORY] saved known=%u checksum=%08lX\n",count(),(unsigned long)checksum());}else Serial.println("[MEMORY] save failed");}
  }
 };
@@ -235,6 +236,13 @@ class Social {
  NimBLECharacteristic* remoteInfo=nullptr;
  NimBLECharacteristic* remoteProfile=nullptr;
  NimBLECharacteristic* remoteAsset=nullptr;
+ struct OTAEvent {uint32_t epoch;uint16_t handle;uint8_t length;uint8_t bytes[PixelOTA::maxPacket];};
+ static inline QueueHandle_t otaInbox=nullptr;
+ NimBLECharacteristic *otaStatus=nullptr;
+ PixelOTA::ESPDriver otaDriver;
+ PixelOTA::Session<PixelOTA::ESPDriver> ota{otaDriver,PixelOTA::target,PixelOTA::panel};
+ uint32_t otaEpoch=0;
+ bool otaPaused=false;
  RemoteWire::Queue remoteQueue;
  uint32_t handledEpoch=0,nextRemoteAt=0,remoteUntil=0,infoAt=0;
  bool remoteAvailable=false,remoteOnAir=false;
@@ -297,6 +305,53 @@ class Social {
  };
  static inline RemoteServerCallbacks remoteServerCallbacks;
  static inline RemoteCharacteristicCallbacks remoteCharacteristicCallbacks;
+ class OTACharacteristicCallbacks:public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* ch,NimBLEConnInfo& c) override {
+   const auto epoch=remoteEpoch.load();const auto handle=c.getConnHandle();
+   if(!otaInbox||!authenticated(c)||!remoteSession(epoch,handle))return;
+   auto value=ch->getValue();if(value.size()<6||value.size()>PixelOTA::maxPacket)return;
+   remoteLastUse.store(millis());
+   OTAEvent e{};e.epoch=epoch;e.handle=handle;e.length=uint8_t(value.size());
+   memcpy(e.bytes,value.data(),e.length);
+   // If the bounded queue fills, the status offset lets the client repair.
+   xQueueSend(otaInbox,&e,0);
+  }
+ };
+ static inline OTACharacteristicCallbacks otaCallbacks;
+ void setOTAStatus(){
+  if(!otaStatus)return;
+  uint8_t bytes[PixelOTA::statusSize];ota.status(bytes);otaStatus->setValue(bytes,sizeof(bytes));
+ }
+ template<class T> static void dropQueue(QueueHandle_t q){if(!q)return;T x{};while(xQueueReceive(q,&x,0)==pdTRUE){}}
+ void tickOTA(uint32_t now,uint32_t epoch,uint16_t handle){
+  if(!otaStatus||!otaInbox)return;
+  bool auth=remoteSession(epoch,handle);
+  const uint8_t oldPhase=ota.phase(),oldError=ota.error();
+  ota.tick(now,auth&&otaEpoch==epoch,Power::thermal==Power::Thermal::Hot);
+  OTAEvent e{};
+  bool updated=false;
+  for(unsigned i=0;i<12&&xQueueReceive(otaInbox,&e,0)==pdTRUE;++i){
+   if(e.epoch!=epoch||e.handle!=handle||!remoteSession(epoch,handle))continue;
+   const bool was=ota.busy();
+   // Do not cancel an already confirmed group. Normal autonomous dialogue can yield.
+   const bool allowed=!collectiveBusy()&&!confirmed.hasTx(now)&&!remoteQueue.pending();
+   if(e.bytes[1]==PixelOTA::Activate||e.bytes[1]==PixelOTA::Rollback)memory.update(now,true);
+   ota.command(e.bytes,e.length,now,allowed,Power::thermal==Power::Thermal::Hot);
+   if(!was&&ota.busy()){otaEpoch=epoch;preemptSocialForCollective(now);Assets::upload.clear();memory.update(now,true);}
+   updated=true;
+  }
+  bool busy=ota.busy();
+  if(busy&&!otaPaused){
+   otaPaused=true;NimBLEDevice::getScan()->stop();NimBLEDevice::getAdvertising()->stop();
+   meshOnAir=remoteOnAir=groupAdvertised=false;
+  }else if(!busy&&otaPaused){
+   otaPaused=false;
+   dropQueue<Received>(inbox);dropQueue<GroupEvent>(groupInbox);dropQueue<MeshEvent>(meshInbox);
+   dropQueue<CollectiveEvent>(collectiveInbox);dropQueue<GroupTextEvent>(textInbox);dropQueue<ConfirmedEvent>(confirmedInbox);dropQueue<AssetMeshEvent>(assetMeshInbox);dropQueue<AliasEvent>(aliasInbox);
+   scanWindow=0;updateGroupScan(now);nextSend=retryAt=now;
+  }
+  if(updated||oldPhase!=ota.phase()||oldError!=ota.error())setOTAStatus();
+ }
  bool radioFree(uint32_t now) const{
   return (!meshOnAir||due(now,meshHoldUntil))&&(!remoteOnAir||due(now,remoteUntil));
  }
@@ -305,7 +360,7 @@ class Social {
   if(!remoteInfo)return;
   const uint8_t caps=remoteCaps(),total=uint8_t(count()),direct=uint8_t(directCount());
   remoteSnapshot.store(uint32_t(total)|(uint32_t(direct)<<8)|(uint32_t(caps)<<16));
-  uint8_t bytes[RemoteWire::groupAssetInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
+  uint8_t bytes[RemoteWire::groupAssetInfoSize+1]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
   memcpy(bytes+5,own,6);bytes[11]=total;bytes[12]=direct;bytes[13]=caps;bytes[14]=uint8_t(Profile::language);
   bytes[15]=uint8_t(Power::thermal);
   if(confirmedInbox){
@@ -315,7 +370,7 @@ class Social {
   }
   if(remoteProfile)bytes[27]=1;
   if(remoteAsset&&Assets::ready){bytes[28]=RemoteWire::AssetWire::slots;bytes[29]=Assets::occupied();}
-  if(confirmedInbox){bytes[30]=ConfirmedWire::timingVersion;bytes[31]=assetMeshInbox&&remoteAsset&&Assets::ready?AssetMeshWire::version:0;remoteInfo->setValue(bytes,sizeof(bytes));}
+  if(confirmedInbox){bytes[30]=ConfirmedWire::timingVersion;bytes[31]=assetMeshInbox&&remoteAsset&&Assets::ready?AssetMeshWire::version:0;bytes[32]=otaStatus&&otaInbox?1:0;remoteInfo->setValue(bytes,sizeof(bytes));}
   else remoteInfo->setValue(bytes,remoteAsset&&Assets::ready?RemoteWire::assetInfoSize:remoteProfile?RemoteWire::profileInfoSize:RemoteWire::infoSize);
  }
  void refreshRemoteProfile(){
@@ -343,7 +398,7 @@ class Social {
   auto* service=remoteServer->createService(RemoteWire::service);if(!service)return false;
   auto* cmd=service->createCharacteristic(RemoteWire::command,NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_ENC|NIMBLE_PROPERTY::WRITE_AUTHEN,RemoteWire::maxSize);
   remoteReceipt=service->createCharacteristic(RemoteWire::receipt,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN|NIMBLE_PROPERTY::NOTIFY,RemoteWire::receiptSize);
-  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::groupAssetInfoSize);
+  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::groupAssetInfoSize+1);
   remoteProfile=service->createCharacteristic(RemoteWire::profile,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::ProfileWire::maxSize);
   if(Assets::ready)remoteAsset=service->createCharacteristic(RemoteWire::asset,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::AssetWire::pageSize);
   if(!cmd||!remoteReceipt||!remoteInfo)return false;
@@ -352,6 +407,14 @@ class Social {
   remoteInfo->setCallbacks(&remoteCharacteristicCallbacks);
   if(remoteProfile)remoteProfile->setCallbacks(&remoteCharacteristicCallbacks);
   if(remoteAsset)remoteAsset->setCallbacks(&remoteCharacteristicCallbacks);
+  otaDriver.initialize();
+  otaInbox=xQueueCreate(12,sizeof(OTAEvent));
+  if(otaInbox){
+   auto* input=service->createCharacteristic("a7e10006-7c9d-46c8-b330-6a85734b5000",NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_ENC|NIMBLE_PROPERTY::WRITE_AUTHEN,PixelOTA::maxPacket);
+   otaStatus=service->createCharacteristic("a7e10007-7c9d-46c8-b330-6a85734b5000",NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,PixelOTA::statusSize);
+   if(input&&otaStatus){input->setCallbacks(&otaCallbacks);otaStatus->setCallbacks(&remoteCharacteristicCallbacks);setOTAStatus();}
+   else otaStatus=nullptr;
+  }
   if(!remoteServer->start())return false; // NimBLE-Arduino 2.4+
   remoteAvailable=true;refreshRemoteInfo();refreshRemoteProfile();refreshAssetPage(0,0);
   uint8_t initial[RemoteWire::receiptSize];RemoteWire::encodeReceipt({},initial,0,0,remoteCaps());remoteReceipt->setValue(initial,sizeof(initial));
@@ -443,11 +506,13 @@ class Social {
     remoteAuthorized.store(false);remoteQueue.reset();remoteServer->disconnect(handle);
    }
   }
+  tickOTA(now,epoch,handle);
   Assets::upload.expire(now);
   if(now-infoAt>=1000){infoAt=now;refreshRemoteInfo();}
   RemoteEvent event{};
   for(unsigned i=0;i<8&&xQueueReceive(remoteInbox,&event,0)==pdTRUE;++i){
    if(!remoteSession(event.epoch,event.handle)||event.epoch!=handledEpoch)continue;
+   if(ota.busy()){sendReceipt({event.command.id,event.command.op,RemoteWire::Busy,0},event.epoch,event.handle);continue;}
    auto r=event.valid?remoteQueue.offer(event.command,event.receivedAt):RemoteWire::Receipt{event.command.id,event.command.op,RemoteWire::Invalid,0};
    sendReceipt(r,event.epoch,event.handle);
    Serial.printf("[REMOTE] request=%lu op=%u status=%u\n",(unsigned long)r.id,r.op,r.status);
@@ -1045,6 +1110,34 @@ public:
  void pollRemote(uint32_t now){
 #if PIXEL_USE_BLE
   if(ready)tickRemote(now);
+#endif
+ }
+ bool otaReady()const{
+#if PIXEL_USE_BLE
+  return remoteAvailable&&otaStatus&&otaInbox;
+#else
+  return false;
+#endif
+ }
+ bool otaBusy()const{
+#if PIXEL_USE_BLE
+  return ota.busy();
+#else
+  return false;
+#endif
+ }
+ unsigned otaPercent()const{
+#if PIXEL_USE_BLE
+  return ota.size()?unsigned(uint64_t(ota.received())*100/ota.size()):0;
+#else
+  return 0;
+#endif
+ }
+ uint8_t otaPhase()const{
+#if PIXEL_USE_BLE
+  return ota.phase();
+#else
+  return 0;
 #endif
  }
  bool remotePending() const{

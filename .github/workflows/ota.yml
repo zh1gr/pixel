@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: PIXEL OTA firmware
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: "Last version component: 0.6.8.BUILD (0-255)"
+        required: true
+        default: "1"
+        type: string
+      publish:
+        description: "Publish built binaries to public ota branch (manual hardware test required)"
+        required: true
+        default: false
+        type: boolean
+permissions:
+  contents: write
+concurrency:
+  group: pixel-ota-publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BUILD: ${{ inputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install pinned toolchain
+        run: |
+          set -euo pipefail
+          [[ "$BUILD" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( BUILD <= 255 ))
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.12
+          arduino-cli lib install 'NimBLE-Arduino@2.4.0' 'U8g2@2.36.19'
+      - name: Compile and validate every board and OLED variant
+        run: |
+          set -euo pipefail
+          export VERSION="0.6.8.$BUILD"
+          mkdir -p "dist/releases/$VERSION"
+          for chip in 3 6; do
+            for panel in 0 1; do
+              out="$RUNNER_TEMP/build-c$chip-p$panel"
+              arduino-cli compile --fqbn "esp32:esp32:esp32c$chip:FlashSize=4M,PartitionScheme=no_ota" \
+                --build-property "upload.maximum_size=2031616" \
+                --build-property "compiler.cpp.extra_flags=-DPIXEL_PANEL_YELLOW_BLUE=$panel -DPIXEL_FW_BUILD=$BUILD" \
+                --output-dir "$out" pixel
+              python3 - "$out" "$chip" "$panel" <<'PY'
+          import hashlib, json, os, pathlib, struct, sys
+          out=pathlib.Path(sys.argv[1]); chip=int(sys.argv[2]); panel=int(sys.argv[3])
+          version=os.environ["VERSION"]
+          binary=out/"pixel.ino.bin"
+          b=binary.read_bytes()
+          assert 256<=len(b)<=0x1f0000, f"Image too large: {len(b)}"
+          assert b[0]==0xe9 and int.from_bytes(b[12:14],"little")=={3:5,6:13}[chip]
+          assert f"PIXEL-OTA/1/C{chip}/P{panel}/V{version}\0".encode() in b, "Wrong target/version marker"
+          table=(out/"pixel.ino.partitions.bin").read_bytes()
+          entries={}
+          for i in range(0,len(table)-31,32):
+              magic,typ,sub,offset,size,label,flags=struct.unpack("<HBBII16sI",table[i:i+32])
+              if magic!=0x50aa: break
+              entries[label.split(b"\0")[0].decode()]=(typ,sub,offset,size)
+          assert entries["nvs"]==(1,2,0x9000,0x5000)
+          assert entries["otadata"]==(1,0,0xe000,0x2000)
+          assert entries["app0"]==(0,0x10,0x10000,0x1f0000)
+          assert entries["app1"]==(0,0x11,0x200000,0x1f0000)
+          path=f"releases/{version}/pixel-c{chip}-p{panel}.bin"
+          pathlib.Path("dist",path).write_bytes(b)
+          manifest=pathlib.Path("dist/manifest.json")
+          m=json.loads(manifest.read_text()) if manifest.exists() else {"schema":1,"releases":[]}
+          m["releases"].append({"version":version,"target":chip,"panel":panel,"size":len(b),"sha256":hashlib.sha256(b).hexdigest(),"path":path,"source":os.environ["GITHUB_SHA"]})
+          manifest.write_text(json.dumps(m,indent=2)+"\n")
+          print(path,len(b))
+          PY
+            done
+          done
+          cp LICENSE dist/LICENSE
+          printf 'PIXEL source: https://github.com/%s/tree/%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" > dist/SOURCE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pixel-ota-0.6.8.${{ inputs.build }}
+          path: dist/
+          if-no-files-found: error
+      - name: Publish immutable version files and manifest
+        if: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          pub="$RUNNER_TEMP/pixel-ota-public"
+          if git ls-remote --exit-code --heads origin refs/heads/ota; then
+            git fetch origin refs/heads/ota
+            git worktree add --detach "$pub" FETCH_HEAD
+          else
+            rc=$?
+            [[ "$rc" == 2 ]]
+            git worktree add --detach "$pub" HEAD
+            git -C "$pub" switch --orphan ota-publish
+          fi
+          python3 - "$pub" <<'PY'
+          import json, pathlib, shutil, sys
+          pub=pathlib.Path(sys.argv[1]); dist=pathlib.Path("dist")
+          manifest=pub/"manifest.json"
+          m=json.loads(manifest.read_text()) if manifest.exists() else {"schema":1,"releases":[]}
+          assert m["schema"]==1 and isinstance(m["releases"],list)
+          new=json.loads((dist/"manifest.json").read_text())
+          for entry in new["releases"]:
+              path=entry["path"]; target=pub/path
+              matching=[e for e in m["releases"] if e["path"]==path]
+              if matching:
+                  assert matching==[entry] and target.read_bytes()==(dist/path).read_bytes(), "Version is immutable; increment BUILD"
+                  continue
+              assert not target.exists()
+              target.parent.mkdir(parents=True,exist_ok=True)
+              shutil.copyfile(dist/path,target)
+              m["releases"].append(entry)
+          assert len(m["releases"])<=1000
+          manifest.write_text(json.dumps(m,indent=2)+"\n")
+          shutil.copyfile(dist/"LICENSE",pub/"LICENSE")
+          (pub/"README.md").write_text("# PIXEL OTA binaries\n\nOriginal project: https://github.com/zh1gr/pixel — GPLv3. Each manifest entry identifies its corresponding source commit at https://github.com/zh1gr/pixel/tree/<source>. Application binaries only; not merged USB flash images.\n")
+          PY
+          git -C "$pub" config user.name "github-actions[bot]"
+          git -C "$pub" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$pub" add manifest.json releases LICENSE README.md
+          if ! git -C "$pub" diff --cached --quiet; then
+            git -C "$pub" commit -m "Publish PIXEL OTA 0.6.8.$BUILD"
+            git -C "$pub" push origin HEAD:refs/heads/ota
+          fi
