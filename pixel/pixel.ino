@@ -66,7 +66,7 @@ void processRemote(uint32_t now){
   social.finishRemoteCommand(Applied);return;
  }
  // Collective phone commands deliberately preempt autonomous activity.
- if(c.op==ConfirmedAction||c.op==ConfirmedText||c.op==ConfirmedMood){
+ if(c.op==ConfirmedAction||c.op==ConfirmedText||c.op==ConfirmedMood||c.op==ConfirmedAsset){
   const uint8_t result=social.startConfirmed(c,now);
   social.finishRemoteCommand(result,result==Applied?uint8_t(social.count()):0);return;
  }
@@ -132,6 +132,7 @@ void loop(){
  requestActivity(social.takeCollectiveActivity(now,!app.active&&!behavior.phrase&&!activity.occupied()&&!remoteView.active()),now);
  RemoteWire::Command collectiveMessage{};
  if(social.takeCollectiveText(now,!app.active&&!behavior.phrase&&!activity.occupied()&&!remoteView.active(),collectiveMessage))collectiveView.apply(collectiveMessage,now);
+ social.takeCollectiveAsset(now,!app.active&&!behavior.phrase&&!activity.occupied()&&!remoteView.active(),collectiveView);
  const bool phoneBusy=remoteView.active()||social.remotePending();
  bool wasActive=app.active;
  app.update(now,behavior.phrase!=nullptr||social.reserved()||social.message(now)!=nullptr||activity.occupied()||Profile::groupTestActive||phoneBusy);
@@ -182,6 +183,14 @@ void loop(){
  const char* holiday=nullptr;
  if(activity.running()){
   const auto k=activity.current().kind;
+  if(k==Action::Kind::Stretch&&!socialMessage&&!appMessage&&!behavior.phrase&&!remoteText){
+   switch(Profile::language){
+    case Language::Russian:holiday="Разминка";break;
+    case Language::Spanish:holiday="Calentamiento";break;
+    case Language::Kazakh:holiday="Жаттығу";break;
+    default:holiday="Warm-up";break;
+   }
+  }
   if(k==Action::Kind::NewYear||k==Action::Kind::Christmas){
    const bool ny=k==Action::Kind::NewYear;
    switch(Profile::language){
@@ -248,6 +257,7 @@ void loop(){
  const auto frame=activity.frame(now);
  if(frame.kind!=Action::Kind::None&&layout.titleReady())
   Action::drawTo(d,frame,U8G2_DRAW_UPPER_LEFT|U8G2_DRAW_UPPER_RIGHT);
+ else if(collectiveView.custom())CustomFace::draw(d,geometry,collectiveView.bitmap);
  else if(remoteView.custom())CustomFace::draw(d,geometry,remoteView.bitmap);
  else Face::draw(geometry,visibleMood,sleeping?0:animation.x,faceY,animation.openness,now,showTitle);
  d.setMaxClipWindow();

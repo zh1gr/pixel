@@ -176,7 +176,8 @@ struct RemotePresentation {
  char text[RemoteWire::maxText+1]{};
  uint8_t bitmap[RemoteWire::AssetWire::bitmapSize]{};
  bool custom() const{return type==RemoteWire::AssetShow;}
- void showAsset(const RemoteWire::AssetWire::Record& r,uint8_t seconds,uint32_t now){type=RemoteWire::AssetShow;memcpy(bitmap,r.bitmap,sizeof(bitmap));until=now+uint32_t(seconds)*1000;}
+ void showAssetBitmap(const uint8_t* bits,uint8_t seconds,uint32_t now){type=RemoteWire::AssetShow;memcpy(bitmap,bits,sizeof(bitmap));until=now+uint32_t(seconds)*1000;}
+ void showAsset(const RemoteWire::AssetWire::Record& r,uint8_t seconds,uint32_t now){showAssetBitmap(r.bitmap,seconds,now);}
  bool active() const{return type!=0;}
  void clear(){type=0;text[0]=0;}
  void update(uint32_t now){if(active()&&due(now,until))clear();}

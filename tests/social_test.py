@@ -155,6 +155,40 @@ int main(){
  offer.type=GroupSeqWire::Prepare;offer.session=52;offer.question=81;
  assert(GroupSeqWire::encode(offer,buf,28));NimBLEDevice::scan.emit(buf,28);social.update(fakeNow,false);
  assert(social.groupBusy()&&!social.message(fakeNow));
+ // Full sketch path for custom group assets: radio inbox -> hash -> READY -> COMMIT -> OLED view.
+ Confirmed::Session leader;leader.begin(mac);
+ RemoteWire::AssetWire::Record drawing{};drawing.used=true;
+ for(unsigned i=0;i<sizeof(drawing.bitmap);++i)drawing.bitmap[i]=uint8_t(i*31+7);
+ RemoteWire::AssetWire::digest(drawing.bitmap,drawing.id);
+ RemoteWire::Command request{};request.op=RemoteWire::ConfirmedAsset;request.id=53;request.ttl=30;request.duration=2;request.length=1;
+ uint8_t members[1][6]{};memcpy(members[0],own,6);
+ assert(leader.startAsset(request,drawing,53,fakeNow,members,1));
+ RemotePresentation view{};unsigned fired=0;bool leaderFired=false;
+ uint32_t end=fakeNow+80000,nextTx=fakeNow;
+ size_t logPos=NimBLEDevice::adv.log.size();
+ for(;fakeNow<end;fakeNow+=100){
+  leader.tick(fakeNow);
+  if(int32_t(fakeNow-nextTx)>=0){
+   ConfirmedWire::Frame g{};AssetMeshWire::Frame a{};
+   if(leader.take(fakeNow,g)){
+    assert(ConfirmedWire::encode(g,buf,28,Profile::collectiveKey));
+    NimBLEDevice::scan.emit(buf,28);nextTx=fakeNow+ConfirmedWire::holdMs+ConfirmedWire::gapMs;
+   }else if(leader.takeAsset(fakeNow,a)){
+    assert(AssetMeshWire::encode(a,buf,28,Profile::collectiveKey));
+    NimBLEDevice::scan.emit(buf,28);nextTx=fakeNow+AssetMeshWire::holdMs+AssetMeshWire::gapMs;
+   }
+  }
+  social.update(fakeNow,false);
+  for(;logPos<NimBLEDevice::adv.log.size();++logPos){
+   const auto& data=NimBLEDevice::adv.log[logPos];ConfirmedWire::Frame g{};AssetMeshWire::Frame a{};
+   if(ConfirmedWire::decode((const uint8_t*)data.data(),data.size(),g,Profile::collectiveKey))leader.receive(g,fakeNow,fakeNow,true);
+   if(AssetMeshWire::decode((const uint8_t*)data.data(),data.size(),a,Profile::collectiveKey))leader.receiveAsset(a,fakeNow,fakeNow);
+  }
+  if(social.takeCollectiveAsset(fakeNow,true,view)){++fired;assert(view.custom()&&!memcmp(view.bitmap,drawing.bitmap,sizeof(drawing.bitmap)));assert(leader.report(fakeNow).ready==1);}
+  RemoteWire::Command c{};if(leader.launch(fakeNow,true,RemoteWire::ConfirmedAsset,c)){assert(!leaderFired);leaderFired=true;}
+ }
+ assert(fired==1&&leaderFired&&leader.report(fakeNow).acked==1);
+ std::cout<<"PASS: complete custom drawing radio to display path in sketch\n";
  std::cout<<"PASS: production sketch compiles with simulated APIs; PN display; early answer before reading; G2 preempts dialogue, rejects delayed answer and launches once; other group acknowledgement and targeted offer interrupt waiting\n";
 }
 ''')

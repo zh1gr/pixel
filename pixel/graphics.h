@@ -386,7 +386,7 @@ inline void drawTo(D& out,Frame frame,uint8_t upperMask){
  switch(frame.kind){
  case Kind::Wave:mood=Mood::Happy;break;
  case Kind::Coffee:case Kind::Water:mood=Mood::Normal;openness=100-slow*13;mouth=false;break;
- case Kind::Stretch:mood=Mood::Happy;dx=slow-2;dy=-6+slow%3;openness=85-slow*10;talk=false;break;
+ case Kind::Stretch:mood=Mood::Normal;dx=0;dy=-5-slow%2;openness=100-slow*12;talk=false;break;
  case Kind::Dance:mood=Mood::Excited;dx=quick*2-4;dy=-7+slow%3;talk=false;break;
  case Kind::Music:mood=Mood::Sleep;dx=0;talk=false;break;
  case Kind::Think:mood=Mood::Skeptical;dx=-2;talk=false;break;
@@ -421,11 +421,17 @@ inline void drawTo(D& out,Frame frame,uint8_t upperMask){
   break;
  }
  case Kind::Stretch:{
-  int y=31-slow;
-  d.drawLine(5,45,11,y);d.drawLine(11,y,20,45);
-  d.drawLine(108,43,116,y);d.drawLine(116,y,123,43);
-  d.drawLine(8,y+1,11,y-3);d.drawLine(11,y-3,14,y+1);
-  d.drawLine(113,y+1,116,y-3);d.drawLine(116,y-3,119,y+1);
+  // Both arms raise dumbbells together and lower slowly. Horizontal bars,
+  // round hands, block weights; no triangular "mountains" or dance steps.
+  const int y=23+slow*3;
+  d.drawLine(24,40,18,y+6);d.drawLine(18,y+6,14,y+2);
+  d.drawLine(103,40,109,y+6);d.drawLine(109,y+6,113,y+2);
+  d.drawHLine(5,y+2,18);d.drawHLine(105,y+2,18);
+  d.drawBox(5,y-2,4,9);d.drawBox(19,y-2,4,9);
+  d.drawBox(105,y-2,4,9);d.drawBox(119,y-2,4,9);
+  d.drawDisc(14,y+2,2);d.drawDisc(113,y+2,2);
+  // Synchronized up/down motion marks stay outside the relationship region.
+  d.drawHLine(8,45,5);d.drawHLine(115,43,5);
   break;
  }
  case Kind::Dance:{

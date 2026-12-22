@@ -206,6 +206,8 @@ class Social {
  struct ConfirmedEvent {ConfirmedWire::Frame frame;uint32_t receivedAt;};
  static inline QueueHandle_t confirmedInbox=nullptr;
  Confirmed::Session confirmed;
+ struct AssetMeshEvent{AssetMeshWire::Frame frame;uint32_t receivedAt;};
+ static inline QueueHandle_t assetMeshInbox=nullptr;
  struct AliasEvent {AliasWire::Frame frame;uint32_t at;};
  static inline QueueHandle_t aliasInbox=nullptr;
  struct AliasRelay {AliasWire::Frame frame{};uint32_t at=0,readyAt=0;bool used=false;};
@@ -303,7 +305,7 @@ class Social {
   if(!remoteInfo)return;
   const uint8_t caps=remoteCaps(),total=uint8_t(count()),direct=uint8_t(directCount());
   remoteSnapshot.store(uint32_t(total)|(uint32_t(direct)<<8)|(uint32_t(caps)<<16));
-  uint8_t bytes[RemoteWire::groupTimingInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
+  uint8_t bytes[RemoteWire::groupAssetInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
   memcpy(bytes+5,own,6);bytes[11]=total;bytes[12]=direct;bytes[13]=caps;bytes[14]=uint8_t(Profile::language);
   bytes[15]=uint8_t(Power::thermal);
   if(confirmedInbox){
@@ -313,7 +315,7 @@ class Social {
   }
   if(remoteProfile)bytes[27]=1;
   if(remoteAsset&&Assets::ready){bytes[28]=RemoteWire::AssetWire::slots;bytes[29]=Assets::occupied();}
-  if(confirmedInbox){bytes[30]=ConfirmedWire::timingVersion;remoteInfo->setValue(bytes,sizeof(bytes));}
+  if(confirmedInbox){bytes[30]=ConfirmedWire::timingVersion;bytes[31]=assetMeshInbox&&remoteAsset&&Assets::ready?AssetMeshWire::version:0;remoteInfo->setValue(bytes,sizeof(bytes));}
   else remoteInfo->setValue(bytes,remoteAsset&&Assets::ready?RemoteWire::assetInfoSize:remoteProfile?RemoteWire::profileInfoSize:RemoteWire::infoSize);
  }
  void refreshRemoteProfile(){
@@ -341,7 +343,7 @@ class Social {
   auto* service=remoteServer->createService(RemoteWire::service);if(!service)return false;
   auto* cmd=service->createCharacteristic(RemoteWire::command,NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_ENC|NIMBLE_PROPERTY::WRITE_AUTHEN,RemoteWire::maxSize);
   remoteReceipt=service->createCharacteristic(RemoteWire::receipt,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN|NIMBLE_PROPERTY::NOTIFY,RemoteWire::receiptSize);
-  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::groupTimingInfoSize);
+  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::groupAssetInfoSize);
   remoteProfile=service->createCharacteristic(RemoteWire::profile,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::ProfileWire::maxSize);
   if(Assets::ready)remoteAsset=service->createCharacteristic(RemoteWire::asset,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::AssetWire::pageSize);
   if(!cmd||!remoteReceipt||!remoteInfo)return false;
@@ -493,6 +495,8 @@ class Social {
    if(textInbox&&GroupTextWire::decode(bytes,data.size(),t.frame,Profile::collectiveKey)){xQueueSend(textInbox,&t,0);return;}
    ConfirmedEvent g2{};g2.receivedAt=millis();
    if(confirmedInbox&&ConfirmedWire::decode(bytes,data.size(),g2.frame,Profile::collectiveKey)){xQueueSend(confirmedInbox,&g2,0);return;}
+   AssetMeshEvent ga{};ga.receivedAt=g.receivedAt;
+   if(assetMeshInbox&&AssetMeshWire::decode(bytes,data.size(),ga.frame,Profile::collectiveKey)){xQueueSend(assetMeshInbox,&ga,0);return;}
    AliasEvent a{};a.at=g.receivedAt;
    if(aliasInbox&&AliasWire::decode(bytes,data.size(),a.frame))xQueueSend(aliasInbox,&a,0);
   }
@@ -611,6 +615,19 @@ class Social {
     refreshRemoteInfo();
    }
   }
+  // If this drawing already exists in a local persistent slot, verify its
+  // hash and reuse it. The remote RAM cache is managed inside Confirmed.
+  if(confirmed.phase()==Confirmed::Preparing&&!confirmed.assetBitmap()&&confirmed.assetId()){
+   for(const auto& r:Assets::records)if(r.used&&!memcmp(r.id,confirmed.assetId(),RemoteWire::AssetWire::idSize)){
+    if(confirmed.provideAsset(r.bitmap,now))Serial.println("[ASSET GROUP] reused local slot");break;
+   }
+  }
+  AssetMeshEvent ga{};
+  for(unsigned i=0;assetMeshInbox&&i<64&&xQueueReceive(assetMeshInbox,&ga,0)==pdTRUE;++i){
+   const bool had=confirmed.assetBitmap()!=nullptr;
+   if(confirmed.receiveAsset(ga.frame,now,ga.receivedAt)&&!had&&confirmed.assetBitmap())
+    Serial.println("[ASSET GROUP] complete bitmap verified");
+  }
   CollectiveEvent c{};
   for(unsigned i=0;i<24&&xQueueReceive(collectiveInbox,&c,0)==pdTRUE;++i){
    if(confirmed.busy()||collectivePlaying||(groupText.busy()&&(due(now,groupText.startAt())||!earlierEvent(c.frame.origin,c.frame.id,groupText.event().origin,groupText.event().id)))){collective.ignore(c.frame,now);continue;}
@@ -636,15 +653,21 @@ class Social {
   if(!collectiveInbox||!radioFree(now)||(meshClock&&!due(now,meshNextAt)))return;
   if(confirmed.busy()||confirmed.hasTx(now)){
    ConfirmedWire::Frame g2{};
-   if(!confirmed.take(now,g2))return;
-   uint8_t bytes[ConfirmedWire::size];NimBLEAdvertisementData data;
-   if(!ConfirmedWire::encode(g2,bytes,sizeof(bytes),Profile::collectiveKey)||!data.setManufacturerData(std::string(reinterpret_cast<const char*>(bytes),sizeof(bytes))))return;
-   groupAdvertised=false;if(!publishBLE(data,false,true)){Serial.printf("[CONFIRMED] TX failed type=%u round=%u\n",g2.type,g2.round);return;}
-   meshOnAir=true;meshClock=true;
-   const uint32_t remaining=uint32_t(g2.remaining)*10;
-   meshHoldUntil=now+(remaining&&remaining<ConfirmedWire::holdMs?remaining:ConfirmedWire::holdMs);
-   meshNextAt=meshHoldUntil+ConfirmedWire::gapMs;
-   return;
+   if(confirmed.take(now,g2)){
+    uint8_t bytes[ConfirmedWire::size];NimBLEAdvertisementData data;
+    if(!ConfirmedWire::encode(g2,bytes,sizeof(bytes),Profile::collectiveKey)||!data.setManufacturerData(std::string(reinterpret_cast<const char*>(bytes),sizeof(bytes))))return;
+    groupAdvertised=false;if(!publishBLE(data,false,true)){Serial.printf("[CONFIRMED] TX failed type=%u round=%u\n",g2.type,g2.round);return;}
+    meshOnAir=true;meshClock=true;
+    const uint32_t remaining=uint32_t(g2.remaining)*10;
+    meshHoldUntil=now+(remaining&&remaining<ConfirmedWire::holdMs?remaining:ConfirmedWire::holdMs);
+    meshNextAt=meshHoldUntil+ConfirmedWire::gapMs;return;
+   }
+   AssetMeshWire::Frame ga{};
+   if(!assetMeshInbox||!confirmed.takeAsset(now,ga))return;
+   uint8_t bytes[AssetMeshWire::size];NimBLEAdvertisementData data;
+   if(!AssetMeshWire::encode(ga,bytes,sizeof(bytes),Profile::collectiveKey)||!data.setManufacturerData(std::string(reinterpret_cast<const char*>(bytes),sizeof(bytes))))return;
+   groupAdvertised=false;if(!publishBLE(data,false,true)){Serial.println("[ASSET GROUP] TX failed; next wave/request may repair");return;}
+   meshOnAir=true;meshClock=true;meshHoldUntil=now+AssetMeshWire::holdMs;meshNextAt=meshHoldUntil+AssetMeshWire::gapMs;return;
   }
   if(groupText.busy()){
    GroupTextWire::Frame t{};
@@ -795,7 +818,10 @@ public:
     collective.begin(own);textInbox=xQueueCreate(48,sizeof(GroupTextEvent));
     if(textInbox)groupText.begin(own);else Serial.println("[GROUP TEXT] queue unavailable");
     confirmedInbox=xQueueCreate(64,sizeof(ConfirmedEvent));
-    if(confirmedInbox)confirmed.begin(own);else Serial.println("[CONFIRMED] queue unavailable");
+    if(confirmedInbox){
+     confirmed.begin(own);assetMeshInbox=xQueueCreate(64,sizeof(AssetMeshEvent));
+     if(!assetMeshInbox)Serial.println("[ASSET GROUP] queue unavailable");
+    }else Serial.println("[CONFIRMED] queue unavailable");
    }else Serial.println("[COLLECTIVE] queue unavailable");
   }
   if(groupsEnabled()){groupInbox=xQueueCreate(32,sizeof(GroupEvent));if(!groupInbox)Serial.println("[GROUP] queue unavailable; legacy-only");}
@@ -894,7 +920,13 @@ public:
   uint8_t members[48][6];unsigned n=0;
   for(const auto& p:peers)if(p.used&&(p.direct||p.mesh)){memcpy(members[n++],p.mac,6);}
   uint32_t id=++serialId;if(!id)id=++serialId;
-  if(!confirmed.start(c,id,now,members,n))return RemoteWire::Invalid;
+  if(c.op==RemoteWire::ConfirmedAsset){
+   if(!assetMeshInbox||!assetAvailable())return RemoteWire::Unsupported;
+   if(!RemoteWire::valid(c))return RemoteWire::Invalid;
+   const auto& record=Assets::records[c.payload[0]];
+   if(!record.used)return RemoteWire::Unavailable;
+   if(!confirmed.startAsset(c,record,id,now,members,n))return RemoteWire::Invalid;
+  }else if(!confirmed.start(c,id,now,members,n))return RemoteWire::Invalid;
   preemptSocialForCollective(now);refreshRemoteInfo();
   Serial.printf("[CONFIRMED] started id=%lu required=%u\n",(unsigned long)id,n);
   return RemoteWire::Applied;
@@ -930,6 +962,20 @@ public:
 #else
   (void)c;(void)now;return RemoteWire::Unsupported;
 #endif
+ }
+ bool takeCollectiveAsset(uint32_t now,bool idle,RemotePresentation& view){
+#if PIXEL_USE_BLE
+  RemoteWire::Command c{};
+  if(confirmed.assetBitmap()&&confirmed.launch(now,idle,RemoteWire::ConfirmedAsset,c)){
+   view.showAssetBitmap(confirmed.assetBitmap(),c.duration,now);
+   collectivePlaying=true;collectiveReleaseAt=now+uint32_t(c.duration)*1000+1000;
+   Serial.printf("[ASSET GROUP] display id=%lu seconds=%u\n",(unsigned long)c.id,c.duration);
+   return true;
+  }
+#else
+  (void)now;(void)idle;(void)view;
+#endif
+  return false;
  }
  bool takeCollectiveText(uint32_t now,bool idle,RemoteWire::Command& c){
 #if PIXEL_USE_BLE

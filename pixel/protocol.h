@@ -297,8 +297,8 @@ constexpr char receipt[]="a7e10002-7c9d-46c8-b330-6a85734b5000";
 constexpr char info[]="a7e10003-7c9d-46c8-b330-6a85734b5000";
 constexpr char profile[]="a7e10004-7c9d-46c8-b330-6a85734b5000";
 constexpr char asset[]="a7e10005-7c9d-46c8-b330-6a85734b5000";
-constexpr size_t maxText=96,maxGroupText=48,headerSize=9,maxSize=headerSize+maxText,receiptSize=12,infoSize=16,extendedInfoSize=27,profileInfoSize=28,assetInfoSize=30,groupTimingInfoSize=31;
-enum Op:uint8_t { Ping=1,Action=2,Mood=3,Text=4,RGB=5,Clear=6,CollectiveAction=7,CollectiveText=8,ConfirmedAction=9,ConfirmedText=10,ConfirmedMood=11,SetProfile=12,ResetProfile=13,AssetBegin=14,AssetChunk=15,AssetCommit=16,AssetShow=17,AssetDelete=18,AssetRead=19 };
+constexpr size_t maxText=96,maxGroupText=48,headerSize=9,maxSize=headerSize+maxText,receiptSize=12,infoSize=16,extendedInfoSize=27,profileInfoSize=28,assetInfoSize=30,groupTimingInfoSize=31,groupAssetInfoSize=32;
+enum Op:uint8_t { Ping=1,Action=2,Mood=3,Text=4,RGB=5,Clear=6,CollectiveAction=7,CollectiveText=8,ConfirmedAction=9,ConfirmedText=10,ConfirmedMood=11,SetProfile=12,ResetProfile=13,AssetBegin=14,AssetChunk=15,AssetCommit=16,AssetShow=17,AssetDelete=18,AssetRead=19,ConfirmedAsset=20 };
 enum Status:uint8_t { Ready=0,Queued=1,Applied=2,Expired=3,Invalid=4,Busy=5,Unsupported=6,Conflict=7,Stale=8,Unavailable=9 };
 struct Command{
  uint32_t id=0;
@@ -430,7 +430,7 @@ inline bool valid(const Command& c){
  case AssetBegin:return c.duration==0&&c.length>=1+AssetWire::idSize&&c.length<=1+AssetWire::idSize+AssetWire::maxLabel&&c.payload[0]<AssetWire::slots&&AssetWire::labelValid(c.payload+1+AssetWire::idSize,c.length-1-AssetWire::idSize);
  case AssetChunk:return c.duration==0&&c.length==2+AssetWire::chunk&&c.payload[0]<AssetWire::slots&&c.payload[1]<AssetWire::parts;
  case AssetCommit:return c.duration==0&&c.length==1+AssetWire::idSize&&c.payload[0]<AssetWire::slots;
- case AssetShow:return c.length==1&&c.payload[0]<AssetWire::slots&&c.duration>=1&&c.duration<=30;
+ case AssetShow:case ConfirmedAsset:return c.length==1&&c.payload[0]<AssetWire::slots&&c.duration>=1&&c.duration<=30;
  case AssetDelete:return c.duration==0&&c.length==1&&c.payload[0]<AssetWire::slots;
  case AssetRead:return c.duration==0&&c.length==2&&c.payload[0]<AssetWire::slots&&c.payload[1]<=AssetWire::parts;
  case Action:case CollectiveAction:case ConfirmedAction:return c.length==1&&c.payload[0]>=1&&c.payload[0]<=12&&c.duration==0;
@@ -798,6 +798,169 @@ public:
 };
 }
 
+
+// GA/GR: optional authenticated bitmap chunks / missing-chunk requests.
+// They are scoped to the already authenticated G2 (leader MAC, event ID,
+// content ID) reservation. No flash writes or unsolicited presentation.
+namespace AssetMeshWire {
+constexpr unsigned size=28,chunk=7,parts=RemoteWire::AssetWire::bitmapSize/chunk;
+constexpr uint32_t all=UINT32_MAX,holdMs=400,gapMs=80;
+constexpr uint8_t version=1,maxHops=3,maxRequestRound=15;
+static_assert(parts==32&&parts*chunk==RemoteWire::AssetWire::bitmapSize,"Bitmap wire geometry");
+enum Type:uint8_t { Data=0,Request=1 };
+struct Frame{
+ uint8_t sender[6]{},type=Data,index=0,hops=0,wave=0,round=0;
+ uint8_t data[chunk]{},leaderSuffix[3]{};
+ uint32_t id=0,missing=0;
+};
+inline bool valid(const Frame& f){
+ if(!f.id||MeshWire::zero(f.sender))return false;
+ if(f.type==Data)return f.index<parts&&f.hops<=maxHops&&f.wave<=1;
+ return f.type==Request&&f.hops>=1&&f.hops<=maxHops+1&&f.round<=maxRequestRound&&f.missing!=0;
+}
+inline bool encode(const Frame& f,uint8_t* b,size_t n,const uint8_t* key){
+ if(!b||!key||n!=size||!valid(f))return false;
+ memset(b,0,n);Protocol::write16(b,Protocol::company);memcpy(b+2,f.sender,6);b[8]='G';b[9]=f.type==Data?'A':'R';Protocol::write32(b+10,f.id);
+ if(f.type==Data){b[14]=uint8_t(f.index|(f.hops<<5)|(f.wave<<7));memcpy(b+15,f.data,chunk);}
+ else{b[14]=uint8_t((f.round<<4)|f.hops);Protocol::write32(b+15,f.missing);memcpy(b+19,f.leaderSuffix,3);}
+ const uint64_t tag=CollectiveWire::sipHash(b,22,key);for(unsigned i=0;i<6;++i)b[22+i]=uint8_t(tag>>(8*i));return true;
+}
+inline bool decode(const uint8_t* b,size_t n,Frame& f,const uint8_t* key){
+ if(!b||!key||n!=size||Protocol::read16(b)!=Protocol::company||b[8]!='G'||(b[9]!='A'&&b[9]!='R'))return false;
+ uint64_t tag=CollectiveWire::sipHash(b,22,key);uint8_t diff=0;for(unsigned i=0;i<6;++i)diff|=uint8_t(b[22+i]^uint8_t(tag>>(8*i)));if(diff)return false;
+ Frame d{};memcpy(d.sender,b+2,6);d.id=Protocol::read32(b+10);
+ if(b[9]=='A'){d.index=b[14]&31;d.hops=(b[14]>>5)&3;d.wave=b[14]>>7;memcpy(d.data,b+15,chunk);}
+ else{d.type=Request;d.hops=b[14]&15;d.round=b[14]>>4;d.missing=Protocol::read32(b+15);memcpy(d.leaderSuffix,b+19,3);}
+ if(!valid(d))return false;f=d;return true;
+}
+}
+namespace AssetMesh {
+class Transfer {
+ using W=AssetMeshWire::Frame;
+ static constexpr unsigned N=AssetMeshWire::parts,C=AssetMeshWire::chunk,B=RemoteWire::AssetWire::bitmapSize,H=RemoteWire::AssetWire::idSize;
+ static constexpr uint32_t all=AssetMeshWire::all;
+ uint8_t local_[6]{},leader_[6]{},hash_[H]{},bitmap_[B]{};
+ bool active_=false,owner_=false,verified_=false;
+ uint32_t id_=0,got_=0,pending_=0,sent_=0,requested_=0,first_=0,second_=0,nextRequest_=0;
+ uint8_t reqRound_=0,wave_=0,hop_[N]{},lastWave_[N]{},queuedWave_[N]{};
+ uint32_t due_[N]{},sentAt_[N]{};
+ struct RequestSlot{W f{};uint32_t at=0;bool used=false,pending=false;} requests_[48]{};
+ // Two RAM-only, content-addressed cache entries. Neither overwrites NVS slots.
+ struct Cached{uint8_t hash[H]{},bitmap[B]{};uint32_t usedAt=0;bool used=false;} cache_[2]{};
+ static bool due(uint32_t now,uint32_t at){return int32_t(now-at)>=0;}
+ uint32_t jitter(unsigned i)const{return 60+(id_^uint32_t(i*67)^uint32_t(local_[5]*37))%200;}
+ void memCache(uint32_t now){
+  Cached* slot=nullptr;
+  for(auto& r:cache_)if(r.used&&!memcmp(r.hash,hash_,H)){slot=&r;break;}
+  if(!slot)for(auto& r:cache_)if(!r.used){slot=&r;break;}
+  if(!slot)slot=now-cache_[0].usedAt>=now-cache_[1].usedAt?&cache_[0]:&cache_[1];
+  slot->used=true;slot->usedAt=now;memcpy(slot->hash,hash_,H);memcpy(slot->bitmap,bitmap_,B);
+ }
+ void queue(unsigned i,uint8_t h,uint8_t w,uint32_t now,bool repair=false){
+  if(h>AssetMeshWire::maxHops)return;
+  const uint32_t bit=uint32_t(1)<<i;
+  if(!repair&&(sent_&bit)&&lastWave_[i]==w&&now-sentAt_[i]<5000)return;
+  if(pending_&bit){if(h<hop_[i])hop_[i]=h;queuedWave_[i]=w;return;}
+  pending_|=bit;hop_[i]=h;queuedWave_[i]=w;due_[i]=now+jitter(i);
+ }
+ void data(W& f,unsigned i,uint8_t h,uint8_t w){
+  f={};f.id=id_;f.index=i;f.hops=h;f.wave=w;memcpy(f.sender,leader_,6);memcpy(f.data,bitmap_+i*C,C);
+ }
+ void request(W& f,uint8_t depth){
+  f={};f.type=AssetMeshWire::Request;f.id=id_;f.hops=depth;f.round=reqRound_++;f.missing=~got_;
+  memcpy(f.sender,local_,6);memcpy(f.leaderSuffix,leader_+3,3);
+ }
+ bool verify(uint32_t now){
+  if(got_!=all)return false;
+  uint8_t id[H];RemoteWire::AssetWire::digest(bitmap_,id);
+  if(memcmp(id,hash_,H)){got_=pending_=sent_=0;verified_=false;nextRequest_=now;return false;}
+  verified_=true;memCache(now);return true;
+ }
+public:
+ void clear(){
+  active_=owner_=verified_=false;id_=got_=pending_=sent_=requested_=first_=second_=0;reqRound_=wave_=0;
+  for(auto& r:requests_)r={};
+ }
+ void begin(const uint8_t* local,const uint8_t* leader,uint32_t id,const uint8_t* hash,uint32_t now,bool owner){
+  clear();active_=true;owner_=owner;id_=id;memcpy(local_,local,6);memcpy(leader_,leader,6);memcpy(hash_,hash,H);
+  nextRequest_=now+8500+jitter(0);
+  for(auto& r:cache_)if(r.used&&!memcmp(hash,r.hash,H)){
+   memcpy(bitmap_,r.bitmap,B);got_=all;r.usedAt=now;verified_=true;break;
+  }
+ }
+ bool active()const{return active_;}
+ bool ready()const{return active_&&verified_;}
+ const uint8_t* hash()const{return active_?hash_:nullptr;}
+ const uint8_t* bitmap()const{return ready()?bitmap_:nullptr;}
+ uint32_t mask()const{return got_;}
+ bool provide(const uint8_t* bits,uint32_t now){
+  if(!active_||!bits)return false;
+  uint8_t h[H];RemoteWire::AssetWire::digest(bits,h);if(memcmp(h,hash_,H))return false;
+  memcpy(bitmap_,bits,B);got_=all;verified_=true;memCache(now);return true;
+ }
+ // Owner receives missing masks; followers relay only upstream requests from
+ // deeper hops, repairing cached fragments locally. Rounds suppress duplicates.
+ bool receive(const W& f,uint32_t now,uint8_t depth){
+  if(!active_||!AssetMeshWire::valid(f)||f.id!=id_)return false;
+  if(f.type==AssetMeshWire::Data){
+   if(owner_||!MeshWire::equal(f.sender,leader_))return false;
+   const uint32_t bit=uint32_t(1)<<f.index;
+   uint8_t* dst=bitmap_+f.index*C;
+   if(got_&bit){if(memcmp(dst,f.data,C))return false;}
+   else{memcpy(dst,f.data,C);got_|=bit;}
+   if(f.hops<AssetMeshWire::maxHops&&f.hops+1<=depth)queue(f.index,f.hops+1,f.wave,now);
+   if(!verified_&&got_==all)verify(now);
+   return true;
+  }
+  if(MeshWire::equal(f.sender,local_)||memcmp(f.leaderSuffix,leader_+3,3)||(!owner_&&(!depth||depth>=f.hops)))return false;
+  RequestSlot* slot=nullptr;
+  for(auto& r:requests_){
+   if(r.used&&MeshWire::equal(r.f.sender,f.sender)){if(f.round<=r.f.round)return false;slot=&r;break;}
+   if(!r.used&&!slot)slot=&r;
+  }
+  if(!slot)return false;
+  slot->used=true;slot->pending=false;slot->f=f;slot->at=now+jitter(f.round);
+  if(owner_){requested_|=f.missing;return true;}
+  // Only the closer relay answers; never exceed the data hop ceiling.
+  if(depth<=AssetMeshWire::maxHops){
+   const uint32_t available=f.missing&got_;
+   for(unsigned i=0;i<N;++i)if(available&(uint32_t(1)<<i))queue(i,depth,uint8_t(f.round&1),now,true);
+   slot->f.missing&=~available;
+  }
+  if(slot->f.missing){slot->f.hops=depth;slot->pending=true;}
+  return true;
+ }
+ bool hasTx(uint32_t now)const{
+  if(!active_)return false;
+  if(owner_)return ready()&&(first_!=all||second_!=all||requested_);
+  if(pending_||(!verified_&&reqRound_<=AssetMeshWire::maxRequestRound&&due(now,nextRequest_)))return true;
+  for(const auto& r:requests_)if(r.pending)return true;return false;
+ }
+ bool take(uint32_t now,uint8_t depth,W& f){
+  if(!active_)return false;
+  if(owner_){
+   if(!ready())return false;
+   uint32_t mask=first_!=all?~first_:second_!=all?~second_:requested_;
+   if(!mask)return false;
+   unsigned i=0;while(!(mask&(uint32_t(1)<<i)))++i;
+   uint32_t bit=uint32_t(1)<<i;
+   if(first_!=all){first_|=bit;data(f,i,0,0);}
+   else if(second_!=all){second_|=bit;data(f,i,0,1);}
+   else{data(f,i,0,wave_);wave_^=1;}
+   requested_&=~bit;return true;
+  }
+  if(depth&&!verified_&&reqRound_<=AssetMeshWire::maxRequestRound&&due(now,nextRequest_)){
+   request(f,depth);nextRequest_=now+4300+unsigned(local_[5])*3;return true;
+  }
+  for(auto& r:requests_)if(r.pending&&due(now,r.at)){f=r.f;r.pending=false;return true;}
+  int selected=-1;for(unsigned i=0;i<N;++i)if((pending_&(uint32_t(1)<<i))&&due(now,due_[i])&&(selected<0||int32_t(due_[i]-due_[selected])<0))selected=i;
+  if(selected<0)return false;
+  const unsigned i=unsigned(selected);const uint32_t bit=uint32_t(1)<<i;
+  pending_&=~bit;sent_|=bit;lastWave_[i]=queuedWave_[i];sentAt_[i]=now;data(f,i,hop_[i],queuedWave_[i]);return true;
+ }
+};
+}
+
 // G2: confirmed phone events. Separate magics keep every deployed decoder and
 // command unchanged. Payload kind is independent of firmware presentation IDs.
 namespace ConfirmedWire {
@@ -806,7 +969,7 @@ constexpr uint32_t maxLeadMs=70000,holdMs=500,gapMs=100;
 constexpr uint8_t timingVersion=2,readyWaves=6,ackWaves=4;
 constexpr uint32_t responseGapMs=2300;
 enum Type:uint8_t { Data=0,Ready=1,Commit=2,Ack=3,Abort=4 };
-enum Kind:uint8_t { Action=1,Text=2,Mood=3,AssetRef=4 }; // AssetRef reserved, not accepted yet.
+enum Kind:uint8_t { Action=1,Text=2,Mood=3,AssetRef=4 }; // Optional: READY only after verified bitmap.
 struct Frame {
  uint8_t sender[6]{},type=Data,hops=0,round=0,index=0,count=0,tail=0,data[6]{};
  uint32_t id=0;uint16_t remaining=0;
@@ -857,6 +1020,7 @@ inline bool decode(const uint8_t* b,size_t n,Frame& f,const uint8_t* key){
 inline uint32_t digest(const uint8_t* b,unsigned n){uint32_t h=2166136261u;for(unsigned i=0;i<n;++i)h=(h^b[i])*16777619u;return h;}
 constexpr uint32_t extra(unsigned n){return n>4?n-4:0;}
 constexpr uint32_t prepareMs(uint8_t kind,unsigned length,unsigned peers){
+ if(kind==AssetRef)return maxLeadMs-(8000+extra(peers)*250);
  return (kind==Text?24000+((length+2+3)/4>4?((length+2+3)/4-4)*1000:0):20000)+extra(peers)*400;
 }
 constexpr uint32_t commitMs(unsigned peers){return 8000+extra(peers)*250;}
@@ -875,6 +1039,7 @@ class Session {
  uint32_t nextReady_=0,nextAck_=0;
  bool owner_=false,readySent_=false,validPayload_=false;
  RemoteWire::Command presentation_{};
+ AssetMesh::Transfer asset_;
  uint32_t request_=0;
  struct Peer{uint8_t mac[6]{};bool ready=false,ack=false;} peers_[48]{};
  struct Recent{uint8_t mac[6]{};uint32_t id=0,at=0;} recent_[32]{};unsigned pos_=0;
@@ -887,13 +1052,18 @@ class Session {
  unsigned length()const{return count_?(count_-1)*C+tail_:0;}
  bool complete()const{return count_&&got_==uint16_t((1u<<count_)-1);}
  uint32_t digest()const{return ConfirmedWire::digest(bytes_,length());}
- bool parse(){
+ bool payloadReady()const{return validPayload_&&(bytes_[0]!=ConfirmedWire::AssetRef||asset_.ready());}
+ bool parse(uint32_t now){
   if(!complete()||length()<3)return false;
   RemoteWire::Command p{};p.id=id_;p.ttl=60;p.duration=bytes_[1];p.length=length()-2;
   switch(bytes_[0]){
    case ConfirmedWire::Action:p.op=RemoteWire::Action;break;
    case ConfirmedWire::Text:p.op=RemoteWire::Text;break;
    case ConfirmedWire::Mood:p.op=RemoteWire::Mood;break;
+   case ConfirmedWire::AssetRef:
+    if(p.length!=RemoteWire::AssetWire::idSize||p.duration<1||p.duration>30)return false;
+    p.op=RemoteWire::ConfirmedAsset;memcpy(p.payload,bytes_+2,p.length);presentation_=p;
+    asset_.begin(local_,leader_,id_,p.payload,now,owner_);return true;
    default:return false;
   }
   memcpy(p.payload,bytes_+2,p.length);if(!RemoteWire::valid(p))return false;presentation_=p;return true;
@@ -901,7 +1071,7 @@ class Session {
  void reset(const uint8_t* leader,uint32_t id,uint32_t now,uint32_t start,bool owner){
   remember(now);memcpy(leader_,leader,6);id_=id;at_=start;created_=now;owner_=owner;
   phase_=Preparing;round_=expected_=ready_=ack_=depth_=count_=tail_=readyWave_=ackWave_=0;nextReady_=nextAck_=now;
-  got_=pending_=0;readySent_=validPayload_=false;request_=0;presentation_={};
+  got_=pending_=0;readySent_=validPayload_=false;request_=0;presentation_={};asset_.clear();
   memset(bytes_,0,sizeof(bytes_));memset(attempts_,0,sizeof(attempts_));for(auto& s:ctrl_)s={};for(auto& p:peers_)p={};
  }
  void terminate(uint8_t phase,uint32_t now){phase_=phase;terminalAt_=now;pending_=0;}
@@ -929,7 +1099,7 @@ class Session {
   F f{};memcpy(f.sender,local_,6);memcpy(f.data,leader_,6);f.id=id_;f.type=type;f.hops=depth_;f.round=wave;enqueue(f,now,true);
  }
  void repeatReady(uint32_t now){
-  if(!owner_&&phase_==Preparing&&validPayload_&&readyWave_<ConfirmedWire::readyWaves&&due(now,nextReady_)){
+  if(!owner_&&phase_==Preparing&&payloadReady()&&readyWave_<ConfirmedWire::readyWaves&&due(now,nextReady_)){
    response(ConfirmedWire::Ready,readyWave_++,now);
    // Independently skew retry waves; avoid lockstep between nearby nodes.
    nextReady_=now+ConfirmedWire::responseGapMs+unsigned(local_[5])*3u;
@@ -949,7 +1119,7 @@ class Session {
  void advance(uint32_t now){
   if(owner_&&phase_==Preparing){
    if(due(now,cutoff_))abort(now);
-   else if(ready_==expected_&&now-created_>=500){
+   else if(payloadReady()&&ready_==expected_&&now-created_>=500){
     // All mandatory neighbors are ready: shorten the initial conservative
     // deadline, leaving the full commit propagation window from this instant.
     const uint32_t early=now+ConfirmedWire::commitMs(expected_);
@@ -986,7 +1156,7 @@ public:
  }
  void tick(uint32_t now){advance(now);}
  bool hasTx(uint32_t now)const{
-  if(phase_==Preparing&&!due(now,at_)&&pending_)return true;
+  if(phase_==Preparing&&!due(now,at_)&&(pending_||asset_.hasTx(now)))return true;
   if(owner_&&phase_==Aborted&&round_<3&&now-terminalAt_<5000)return true;
   for(const auto& s:ctrl_)if(s.used&&s.sent<2&&controlAllowed(s.f,now))return true;
   return false;
@@ -996,19 +1166,47 @@ public:
   const uint32_t until=phaseDeadline();
   return {request_,phase_,expected_,ready_,ack_,uint16_t(busy()&&!due(now,until)?(until-now+999)/1000:0)};
  }
- bool start(const RemoteWire::Command& c,uint32_t id,uint32_t now,const uint8_t (*members)[6],unsigned n){
-  if(busy()||hasTx(now)||!id||n>48||!RemoteWire::valid(c)||(c.op!=RemoteWire::ConfirmedAction&&c.op!=RemoteWire::ConfirmedText&&c.op!=RemoteWire::ConfirmedMood))return false;
-  uint8_t k=c.op==RemoteWire::ConfirmedAction?ConfirmedWire::Action:c.op==RemoteWire::ConfirmedText?ConfirmedWire::Text:ConfirmedWire::Mood;
-  auto prep=ConfirmedWire::prepareMs(k,c.length,n),commit=ConfirmedWire::commitMs(n);
+private:
+ bool beginPayload(const RemoteWire::Command& c,uint8_t k,const uint8_t* payload,unsigned length,uint32_t id,uint32_t now,const uint8_t (*members)[6],unsigned n){
+  if(busy()||hasTx(now)||!id||n>48||(!members&&n)||!RemoteWire::valid(c))return false;
+  const auto prep=ConfirmedWire::prepareMs(k,length,n),commit=ConfirmedWire::commitMs(n);
   reset(local_,id,now,now+prep+commit,true);cutoff_=now+prep;request_=c.id;
   for(unsigned i=0;i<n;++i){
    if(MeshWire::zero(members[i])||MeshWire::equal(members[i],local_))continue;bool duplicate=false;
    for(unsigned j=0;j<expected_;++j)if(MeshWire::equal(peers_[j].mac,members[i]))duplicate=true;
    if(!duplicate)memcpy(peers_[expected_++].mac,members[i],6);
   }
-  unsigned len=c.length+2;count_=(len+C-1)/C;tail_=(len-1)%C+1;bytes_[0]=k;bytes_[1]=c.duration;memcpy(bytes_+2,c.payload,c.length);
+  unsigned len=length+2;count_=(len+C-1)/C;tail_=(len-1)%C+1;bytes_[0]=k;bytes_[1]=c.duration;memcpy(bytes_+2,payload,length);
   got_=pending_=uint16_t((1u<<count_)-1);for(unsigned i=0;i<count_;++i){hop_[i]=0;dataDue_[i]=now;}
-  validPayload_=parse();return validPayload_;
+  validPayload_=parse(now);return validPayload_;
+ }
+public:
+ bool start(const RemoteWire::Command& c,uint32_t id,uint32_t now,const uint8_t (*members)[6],unsigned n){
+  if(c.op!=RemoteWire::ConfirmedAction&&c.op!=RemoteWire::ConfirmedText&&c.op!=RemoteWire::ConfirmedMood)return false;
+  const uint8_t k=c.op==RemoteWire::ConfirmedAction?ConfirmedWire::Action:c.op==RemoteWire::ConfirmedText?ConfirmedWire::Text:ConfirmedWire::Mood;
+  return beginPayload(c,k,c.payload,c.length,id,now,members,n);
+ }
+ bool startAsset(const RemoteWire::Command& c,const RemoteWire::AssetWire::Record& r,uint32_t id,uint32_t now,const uint8_t (*members)[6],unsigned n){
+  if(c.op!=RemoteWire::ConfirmedAsset||!RemoteWire::AssetWire::valid(r))return false;
+  return beginPayload(c,ConfirmedWire::AssetRef,r.id,sizeof(r.id),id,now,members,n)&&asset_.provide(r.bitmap,now);
+ }
+ const uint8_t* assetId()const{return kind()==ConfirmedWire::AssetRef?asset_.hash():nullptr;}
+ const uint8_t* assetBitmap()const{return asset_.bitmap();}
+ bool provideAsset(const uint8_t* bits,uint32_t now){
+  if(phase_!=Preparing||!assetId()||!asset_.provide(bits,now))return false;
+  repeatReady(now);return true;
+ }
+ bool receiveAsset(const AssetMeshWire::Frame& f,uint32_t now,uint32_t rx){
+  if(phase_!=Preparing||!assetId()||int32_t(now-rx)>1500||f.id!=id_)return false;
+  if(owner_&&f.type==AssetMeshWire::Request){
+   bool eligible=false;for(unsigned i=0;i<expected_;++i)if(MeshWire::equal(f.sender,peers_[i].mac)&&!peers_[i].ready){eligible=true;break;}
+   if(!eligible)return false;
+  }
+  const bool accepted=asset_.receive(f,now,depth_);
+  if(accepted)repeatReady(now);return accepted;
+ }
+ bool takeAsset(uint32_t now,AssetMeshWire::Frame& f){
+  advance(now);return phase_==Preparing&&assetId()&&!due(now,at_)&&asset_.take(now,depth_,f);
  }
  bool receive(const F& f,uint32_t now,uint32_t rx,bool available){
   if(!ConfirmedWire::valid(f)||MeshWire::equal(f.sender,local_)||int32_t(now-rx)>1500)return false;
@@ -1031,7 +1229,7 @@ public:
     if(!(pending_&bit)&&!attempts_[f.index]){pending_|=bit;hop_[f.index]=f.hops+1;dataDue_[f.index]=now+delay(f);}
     else if((pending_&bit)&&f.hops+1<hop_[f.index])hop_[f.index]=f.hops+1;
    }
-   if(!validPayload_&&complete()){validPayload_=parse();if(validPayload_){nextReady_=now;repeatReady(now);}}
+   if(!validPayload_&&complete()){validPayload_=parse(now);if(validPayload_){nextReady_=now;repeatReady(now);}}
    return true;
   }
   if(f.id!=id_)return false;
@@ -1055,7 +1253,7 @@ public:
    if(phase_!=Aborted||now-terminalAt_>=5000)return false;
    if(f.hops<3){F r=f;++r.hops;enqueue(r,now);}return true;
   }
-  if(f.type!=ConfirmedWire::Commit||(phase_!=Preparing&&phase_!=Committed)||!validPayload_||!readySent_||Protocol::read32(f.data)!=digest())return false;
+  if(f.type!=ConfirmedWire::Commit||(phase_!=Preparing&&phase_!=Committed)||!payloadReady()||!readySent_||Protocol::read32(f.data)!=digest())return false;
   const auto estimate=rx+uint32_t(f.remaining)*10;
   if(due(now,estimate)||due(now,at_))return false;
   if(int32_t(estimate-at_)<0)at_=estimate;
@@ -1075,11 +1273,11 @@ public:
   unsigned i=N;for(unsigned j=0;j<count_;++j)if((pending_&(1u<<j))&&due(now,dataDue_[j])&&(i==N||attempts_[j]<attempts_[i]||(attempts_[j]==attempts_[i]&&int32_t(dataDue_[j]-dataDue_[i])<0)))i=j;
   if(i==N)return false;
   f={};f.id=id_;memcpy(f.sender,leader_,6);f.index=i;f.count=count_;f.tail=tail_;f.hops=hop_[i];f.remaining=uint16_t((at_-now+9)/10);memcpy(f.data,bytes_+i*C,C);
-  if(++attempts_[i]>=(count_<=8?5:3))pending_&=uint16_t(~(1u<<i));else dataDue_[i]=now+1000;return true;
+  if(++attempts_[i]>=(kind()==ConfirmedWire::AssetRef?3:count_<=8?5:3))pending_&=uint16_t(~(1u<<i));else dataDue_[i]=now+1000;return true;
  }
  bool launch(uint32_t now,bool idle,uint8_t op,RemoteWire::Command& out){
   advance(now);
-  if(phase_!=Committed||!idle||!due(now,at_)||!validPayload_||presentation_.op!=op)return false;
+  if(phase_!=Committed||!idle||!due(now,at_)||!payloadReady()||presentation_.op!=op)return false;
   out=presentation_;terminate(Started,now);return true;
  }
 };
