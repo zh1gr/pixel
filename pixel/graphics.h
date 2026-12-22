@@ -80,6 +80,20 @@ private:
 };
 }
 
+// Bitmap pixels fit within the same face region as built-in expressions.
+// 64 x 28, row-major, MSB first. Uniform aspect ratio; no footer pixels.
+namespace CustomFace {
+template<typename D> void draw(D& d,DisplayLayout::Geometry g,const uint8_t* bits){
+ namespace W=RemoteWire::AssetWire;
+ const int h=g.bottom()-g.top(),w=h*W::width/W::height,x0=(DisplayLayout::width-w)/2;
+ for(int y=0;y<W::height;++y)for(int x=0;x<W::width;++x){
+  if(!(bits[y*(W::width/8)+x/8]&(0x80u>>(x&7))))continue;
+  const int x1=x0+x*w/W::width,x2=x0+(x+1)*w/W::width;
+  const int y1=g.top()+y*h/W::height,y2=g.top()+(y+1)*h/W::height;
+  if(x2>x1&&y2>y1)d.drawBox(x1,y1,x2-x1,y2-y1);
+ }
+}
+}
 // ── face_render ──
 enum class Mood : uint8_t { Normal, Happy, Angry, Sad, Surprised, Sleep, Confused, Wink, Excited, Bored, Skeptical, Scared };
 namespace Face {

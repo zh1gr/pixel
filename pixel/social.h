@@ -222,6 +222,7 @@ class Social {
  NimBLEServer* remoteServer=nullptr;
  NimBLECharacteristic* remoteInfo=nullptr;
  NimBLECharacteristic* remoteProfile=nullptr;
+ NimBLECharacteristic* remoteAsset=nullptr;
  RemoteWire::Queue remoteQueue;
  uint32_t handledEpoch=0,nextRemoteAt=0,remoteUntil=0,infoAt=0;
  bool remoteAvailable=false,remoteOnAir=false;
@@ -292,7 +293,7 @@ class Social {
   if(!remoteInfo)return;
   const uint8_t caps=remoteCaps(),total=uint8_t(count()),direct=uint8_t(directCount());
   remoteSnapshot.store(uint32_t(total)|(uint32_t(direct)<<8)|(uint32_t(caps)<<16));
-  uint8_t bytes[RemoteWire::profileInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
+  uint8_t bytes[RemoteWire::assetInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
   memcpy(bytes+5,own,6);bytes[11]=total;bytes[12]=direct;bytes[13]=caps;bytes[14]=uint8_t(Profile::language);
   bytes[15]=uint8_t(Power::thermal);
   if(confirmedInbox){
@@ -300,13 +301,20 @@ class Social {
    bytes[16]=1;bytes[17]=r.phase;bytes[18]=r.expected;bytes[19]=r.ready;bytes[20]=r.acked;
    Protocol::write16(bytes+21,r.seconds);Protocol::write32(bytes+23,r.request);
   }
-  if(remoteProfile){bytes[27]=1;remoteInfo->setValue(bytes,sizeof(bytes));}
-  else remoteInfo->setValue(bytes,confirmedInbox?RemoteWire::extendedInfoSize:RemoteWire::infoSize);
+  if(remoteProfile)bytes[27]=1;
+  if(remoteAsset&&Assets::ready){bytes[28]=RemoteWire::AssetWire::slots;bytes[29]=Assets::occupied();remoteInfo->setValue(bytes,sizeof(bytes));}
+  else remoteInfo->setValue(bytes,remoteProfile?RemoteWire::profileInfoSize:confirmedInbox?RemoteWire::extendedInfoSize:RemoteWire::infoSize);
  }
  void refreshRemoteProfile(){
   if(!remoteProfile)return;
   uint8_t bytes[RemoteWire::ProfileWire::maxSize]{};const size_t n=RemoteWire::ProfileWire::encode(Profile::settings,bytes,sizeof(bytes));
   if(n)remoteProfile->setValue(bytes,n);
+ }
+ bool refreshAssetPage(uint8_t slot,uint8_t page){
+  namespace W=RemoteWire::AssetWire;
+  if(!remoteAsset||!Assets::ready||slot>=W::slots)return false;
+  uint8_t bytes[W::pageSize]{};const size_t n=W::page(Assets::records[slot],slot,page,bytes,sizeof(bytes));
+  if(!n)return false;remoteAsset->setValue(bytes,n);return true;
  }
  bool beginRemote(){
   if(!Profile::remoteControl)return false;
@@ -322,15 +330,17 @@ class Social {
   auto* service=remoteServer->createService(RemoteWire::service);if(!service)return false;
   auto* cmd=service->createCharacteristic(RemoteWire::command,NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_ENC|NIMBLE_PROPERTY::WRITE_AUTHEN,RemoteWire::maxSize);
   remoteReceipt=service->createCharacteristic(RemoteWire::receipt,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN|NIMBLE_PROPERTY::NOTIFY,RemoteWire::receiptSize);
-  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::profileInfoSize);
+  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::assetInfoSize);
   remoteProfile=service->createCharacteristic(RemoteWire::profile,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::ProfileWire::maxSize);
+  if(Assets::ready)remoteAsset=service->createCharacteristic(RemoteWire::asset,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::AssetWire::pageSize);
   if(!cmd||!remoteReceipt||!remoteInfo)return false;
   cmd->setCallbacks(&remoteCharacteristicCallbacks);
   remoteReceipt->setCallbacks(&remoteCharacteristicCallbacks);
   remoteInfo->setCallbacks(&remoteCharacteristicCallbacks);
   if(remoteProfile)remoteProfile->setCallbacks(&remoteCharacteristicCallbacks);
+  if(remoteAsset)remoteAsset->setCallbacks(&remoteCharacteristicCallbacks);
   if(!remoteServer->start())return false; // NimBLE-Arduino 2.4+
-  remoteAvailable=true;refreshRemoteInfo();refreshRemoteProfile();
+  remoteAvailable=true;refreshRemoteInfo();refreshRemoteProfile();refreshAssetPage(0,0);
   uint8_t initial[RemoteWire::receiptSize];RemoteWire::encodeReceipt({},initial,0,0,remoteCaps());remoteReceipt->setValue(initial,sizeof(initial));
   nextRemoteAt=millis()+random(1800,4501);
   Serial.printf("[REMOTE] GATT ready name=%s (PIN on OLED only)\n",remoteName);
@@ -406,7 +416,7 @@ class Social {
   if(!remoteAvailable)return;
   const auto epoch=remoteEpoch.load();const auto handle=remoteHandle.load();
   if(epoch!=handledEpoch){
-   remoteQueue.reset();handledEpoch=epoch;
+   remoteQueue.reset();Assets::upload.clear();refreshAssetPage(0,0);handledEpoch=epoch;
    // A successful connection stops ADV_IND in the controller. Resume the
    // current dialogue/heartbeat promptly; never reuse a cached group packet.
    remoteOnAir=false;groupAdvertised=false;nextSend=now;retryAt=now;
@@ -420,6 +430,7 @@ class Social {
     remoteAuthorized.store(false);remoteQueue.reset();remoteServer->disconnect(handle);
    }
   }
+  Assets::upload.expire(now);
   if(now-infoAt>=1000){infoAt=now;refreshRemoteInfo();}
   RemoteEvent event{};
   for(unsigned i=0;i<8&&xQueueReceive(remoteInbox,&event,0)==pdTRUE;++i){
@@ -896,6 +907,38 @@ public:
   }
 #endif
   (void)out;(void)n;return false;
+ }
+ bool assetAvailable() const{
+#if PIXEL_USE_BLE
+  return remoteAsset&&Assets::ready;
+#else
+  return false;
+#endif
+ }
+ uint8_t assetCommand(const RemoteWire::Command& c,uint32_t now){
+#if PIXEL_USE_BLE
+  using namespace RemoteWire;namespace W=AssetWire;
+  if(!assetAvailable())return Unsupported;
+  if(!valid(c))return Invalid;
+  const uint8_t slot=c.payload[0];
+  if(c.op==AssetRead)return refreshAssetPage(slot,c.payload[1])?Applied:Unavailable;
+  if(collectiveBusy())return Busy;
+  if(c.op==AssetBegin)return Assets::upload.begin(slot,c.payload+1,c.payload+1+W::idSize,c.length-1-W::idSize,now)?Applied:Invalid;
+  if(c.op==AssetChunk)return Assets::upload.part(slot,c.payload[1],c.payload+2,now)?Applied:Conflict;
+  if(c.op==AssetCommit){
+   const auto* r=Assets::upload.complete(slot,c.payload+1,now);
+   if(!r)return Invalid;
+   if(!Assets::save(slot,*r))return Unavailable;
+   Assets::upload.clear();refreshAssetPage(slot,0);refreshRemoteInfo();return Applied;
+  }
+  if(c.op==AssetDelete){
+   if(!Assets::erase(slot))return Unavailable;
+   Assets::upload.clear();refreshAssetPage(slot,0);refreshRemoteInfo();return Applied;
+  }
+#else
+  (void)c;(void)now;
+#endif
+  return RemoteWire::Unsupported;
  }
  void profileChanged(){
 #if PIXEL_USE_BLE

@@ -58,6 +58,7 @@ struct Preferences{
  size_t getBytesLength(const char* key){return disk[space+"/"+key].size();}
  size_t getBytes(const char* key,void* out,size_t n){
   const auto& b=disk[space+"/"+key];if(b.size()!=n)return 0;memcpy(out,b.data(),n);return n;}
+ bool remove(const char* key){if(failWrite)return false;return disk.erase(space+"/"+key)>0;}
  size_t putBytes(const char* key,const void* data,size_t n){
   if(failWrite)return 0;
   const auto* b=static_cast<const uint8_t*>(data);disk[space+"/"+key]={b,b+n};++writes;return n;}
@@ -90,6 +91,20 @@ int main(){
  Preferences::failOpen=true;assert(begin()&&!profileReady&&!save(v));
  assert((Preferences::disk["pixel-social/memory"]==std::vector<uint8_t>{22,44,66}));
  std::cout<<"PASS: default / saved / restored profile, no-op write, NVS write failure, corruption fallback, reset, unchanged social memory\n";
+ Preferences::failOpen=false;
+ namespace W=RemoteWire::AssetWire;
+ Assets::begin();assert(Assets::ready&&Assets::occupied()==0);
+ W::Record a{};a.used=true;memcpy(a.label,"Happy",6);a.labelLength=5;
+ for(unsigned i=0;i<W::bitmapSize;++i)a.bitmap[i]=uint8_t(i);W::digest(a.bitmap,a.id);
+ assert(Assets::save(3,a)&&Assets::occupied()==8);unsigned w=Preferences::writes;
+ assert(Assets::save(3,a)&&Preferences::writes==w);
+ Assets::begin();assert(Assets::occupied()==8&&!memcmp(Assets::records[3].bitmap,a.bitmap,W::bitmapSize));
+ auto b=a;b.bitmap[20]^=1;W::digest(b.bitmap,b.id);
+ Preferences::failWrite=true;assert(!Assets::save(3,b)&&!Assets::erase(3));assert(!memcmp(Assets::records[3].id,a.id,8));
+ Preferences::failWrite=false;assert(Assets::erase(3)&&Assets::occupied()==0);
+ assert(Assets::save(7,b));Preferences::disk["pixel-assets/a7"][12]^=128;Assets::begin();assert(Assets::occupied()==0);
+ assert((Preferences::disk["pixel-social/memory"]==std::vector<uint8_t>{22,44,66}));
+ std::cout<<"PASS: asset catalog save, no-op, restore, storage error, delete, corrupt record rejection, social memory isolated\n";
 }
 ''')
     subprocess.run(["g++","-std=c++17","-O2","-I",str(d),"-I",str(root/"pixel"),str(d/"test.cpp"),"-o",str(d/"test")],check=True)

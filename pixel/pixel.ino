@@ -46,6 +46,15 @@ void processRemote(uint32_t now){
  const auto* p=social.remoteCommand();if(!p)return;
  const auto c=*p;
  using namespace RemoteWire;
+ // Asset metadata / chunks do not reserve the display; commit is atomic per slot.
+ if(c.op>=AssetBegin&&c.op<=AssetRead&&c.op!=AssetShow){
+  social.finishRemoteCommand(social.assetCommand(c,now));return;
+ }
+ if(c.op==AssetShow){
+  if(!social.assetAvailable()){social.finishRemoteCommand(Unsupported);return;}
+  if(!Assets::records[c.payload[0]].used){social.finishRemoteCommand(Unavailable);return;}
+  if(social.collectiveBusy()){social.finishRemoteCommand(Busy);return;}
+ }
  // Profile commands are local, authenticated, and applied at a safe presentation boundary.
  if(c.op==SetProfile||c.op==ResetProfile){
   if(social.collectiveBusy()){social.finishRemoteCommand(Busy);return;}
@@ -80,6 +89,7 @@ void processRemote(uint32_t now){
   if(!activity.submit(intent,now))return;
   logActivity("queued",intent);social.finishRemoteCommand(Applied);return;
  }
+ if(c.op==AssetShow){remoteView.showAsset(Assets::records[c.payload[0]],c.duration,now);social.finishRemoteCommand(Applied);return;}
  if(remoteView.apply(c,now))social.finishRemoteCommand(Applied);
  else social.finishRemoteCommand(Unsupported);
 }
@@ -89,6 +99,7 @@ void setup(){
  Serial.printf("[PIXEL] v%s | Protocol: %u | OLED: %s\n",Firmware::version,(unsigned)Protocol::version,DisplayLayout::adaptive?"monochrome adaptive":"yellow-blue fixed");
  Power::begin();randomSeed(esp_random());
  if(!Profile::begin())Serial.println("Personality init failed; using default");
+ Assets::begin();
  Screen::begin();
  uint32_t now=millis();
  layout.begin(now);animation.begin(now);behavior.profileChanged(now);app.begin(now);activityScheduler.begin(now);
@@ -217,6 +228,7 @@ void loop(){
  const auto frame=activity.frame(now);
  if(frame.kind!=Action::Kind::None&&layout.titleReady())
   Action::drawTo(d,frame,U8G2_DRAW_UPPER_LEFT|U8G2_DRAW_UPPER_RIGHT);
+ else if(remoteView.custom())CustomFace::draw(d,geometry,remoteView.bitmap);
  else Face::draw(geometry,visibleMood,sleeping?0:animation.x,faceY,animation.openness,now,showTitle);
  d.setMaxClipWindow();
  if(peer&&!groupIndicator)Screen::relationship(affinity);

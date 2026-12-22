@@ -12,7 +12,7 @@
 #include "protocol.h"
 
 // Personal settings: see Profile::name, language, appMode below.
-namespace Firmware { constexpr char version[]="0.6.7.0"; constexpr uint8_t major=0,minor=6,patch=7,build=0; }
+namespace Firmware { constexpr char version[]="0.6.7.1"; constexpr uint8_t major=0,minor=6,patch=7,build=1; }
 // 0 = monochrome (C3 production); 1 = older yellow/blue OLED.
 #ifndef PIXEL_PANEL_YELLOW_BLUE
 #define PIXEL_PANEL_YELLOW_BLUE 0
@@ -131,6 +131,44 @@ constexpr const char* ironic[]={"Oh, again?","Works on my PC","Not my bug","Try 
 constexpr unsigned phraseCount=sizeof(phrases)/sizeof(phrases[0]);
 constexpr unsigned ironicCount=sizeof(ironic)/sizeof(ironic[0]);
 constexpr long scale(long a,long b,uint8_t v){return a+(b-a)*v/100;}
+}
+
+// ── custom drawings: separate NVS, bounded local catalog ──
+namespace Assets {
+namespace Wire=RemoteWire::AssetWire;
+inline Preferences prefs;
+inline bool ready=false;
+inline Wire::Record records[Wire::slots]{};
+inline Wire::Upload upload;
+inline void key(uint8_t slot,char* out){out[0]='a';out[1]='0'+slot;out[2]=0;}
+inline uint8_t occupied(){
+ uint8_t mask=0;for(unsigned i=0;i<Wire::slots;++i)if(records[i].used)mask|=1u<<i;return mask;
+}
+inline void begin(){
+ upload.clear();ready=prefs.begin("pixel-assets",false);uint8_t b[Wire::recordSize]{};
+ for(uint8_t i=0;i<Wire::slots;++i){
+  records[i]={};if(!ready)continue;char k[3];key(i,k);const size_t n=prefs.getBytesLength(k);
+  if(n&&n<=sizeof(b)&&prefs.getBytes(k,b,n)==n)Wire::decode(b,n,records[i]);
+ }
+ Serial.printf("[ASSET] storage=%s mask=%02X\n",ready?"ready":"unavailable",occupied());
+}
+inline bool save(uint8_t slot,const Wire::Record& r){
+ if(!ready||slot>=Wire::slots)return false;
+ uint8_t b[Wire::recordSize]{},before[Wire::recordSize]{};
+ const size_t n=Wire::encode(r,b,sizeof(b)),old=Wire::encode(records[slot],before,sizeof(before));
+ if(!n)return false;
+ char k[3];key(slot,k);
+ if(n!=old||memcmp(b,before,n)){
+  if(prefs.putBytes(k,b,n)!=n){Serial.println("[ASSET] save failed");return false;}
+ }
+ records[slot]=r;return true;
+}
+inline bool erase(uint8_t slot){
+ if(!ready||slot>=Wire::slots)return false;
+ char k[3];key(slot,k);
+ if(prefs.getBytesLength(k)&&!prefs.remove(k))return false;
+ records[slot]={};return true;
+}
 }
 
 // ── board ──

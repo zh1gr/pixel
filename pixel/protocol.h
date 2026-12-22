@@ -296,8 +296,9 @@ constexpr char command[]="a7e10001-7c9d-46c8-b330-6a85734b5000";
 constexpr char receipt[]="a7e10002-7c9d-46c8-b330-6a85734b5000";
 constexpr char info[]="a7e10003-7c9d-46c8-b330-6a85734b5000";
 constexpr char profile[]="a7e10004-7c9d-46c8-b330-6a85734b5000";
-constexpr size_t maxText=96,maxGroupText=48,headerSize=9,maxSize=headerSize+maxText,receiptSize=12,infoSize=16,extendedInfoSize=27,profileInfoSize=28;
-enum Op:uint8_t { Ping=1,Action=2,Mood=3,Text=4,RGB=5,Clear=6,CollectiveAction=7,CollectiveText=8,ConfirmedAction=9,ConfirmedText=10,ConfirmedMood=11,SetProfile=12,ResetProfile=13 };
+constexpr char asset[]="a7e10005-7c9d-46c8-b330-6a85734b5000";
+constexpr size_t maxText=96,maxGroupText=48,headerSize=9,maxSize=headerSize+maxText,receiptSize=12,infoSize=16,extendedInfoSize=27,profileInfoSize=28,assetInfoSize=30;
+enum Op:uint8_t { Ping=1,Action=2,Mood=3,Text=4,RGB=5,Clear=6,CollectiveAction=7,CollectiveText=8,ConfirmedAction=9,ConfirmedText=10,ConfirmedMood=11,SetProfile=12,ResetProfile=13,AssetBegin=14,AssetChunk=15,AssetCommit=16,AssetShow=17,AssetDelete=18,AssetRead=19 };
 enum Status:uint8_t { Ready=0,Queued=1,Applied=2,Expired=3,Invalid=4,Busy=5,Unsupported=6,Conflict=7,Stale=8,Unavailable=9 };
 struct Command{
  uint32_t id=0;
@@ -357,11 +358,81 @@ inline bool decode(const uint8_t* b,size_t n,Settings& s){
  s=v;return true;
 }
 }
+// Local bitmap format v1. Hash identifies pixels, not the slot or label.
+namespace AssetWire {
+constexpr uint8_t version=1,width=64,height=28,slots=8,parts=4,chunk=56,maxLabel=24;
+constexpr size_t bitmapSize=width*height/8,idSize=8,pageHeader=12,pageSize=pageHeader+chunk,recordHeader=10,recordSize=recordHeader+maxLabel+bitmapSize;
+constexpr uint32_t uploadTimeout=60000;
+static_assert(parts*chunk==bitmapSize,"Asset chunks must cover the bitmap");
+struct Record {
+ bool used=false;uint8_t id[idSize]{},labelLength=0;char label[maxLabel+1]{};
+ uint8_t bitmap[bitmapSize]{};
+};
+inline void digest(const uint8_t* bitmap,uint8_t* out){
+ uint64_t hash=14695981039346656037ULL;
+ const uint8_t prefix[3]={version,width,height};for(uint8_t b:prefix)hash=(hash^b)*1099511628211ULL;
+ for(size_t i=0;i<bitmapSize;++i)hash=(hash^bitmap[i])*1099511628211ULL;
+ for(unsigned i=0;i<idSize;++i)out[i]=uint8_t(hash>>(8*i));
+}
+inline bool labelValid(const uint8_t* b,size_t n){return n<=maxLabel&&(!n||textValid(b,n));}
+inline bool valid(const Record& r){
+ uint8_t id[idSize]{};digest(r.bitmap,id);
+ return r.used&&r.labelLength<=maxLabel&&r.label[r.labelLength]==0&&labelValid(reinterpret_cast<const uint8_t*>(r.label),r.labelLength)&&!std::memcmp(id,r.id,idSize);
+}
+inline size_t encode(const Record& r,uint8_t* out,size_t cap){
+ const size_t n=recordHeader+r.labelLength+bitmapSize;
+ if(!out||cap<n||!valid(r))return 0;
+ out[0]=version;std::memcpy(out+1,r.id,idSize);out[9]=r.labelLength;
+ std::memcpy(out+recordHeader,r.label,r.labelLength);std::memcpy(out+recordHeader+r.labelLength,r.bitmap,bitmapSize);return n;
+}
+inline bool decode(const uint8_t* b,size_t n,Record& r){
+ if(!b||n<recordHeader+bitmapSize||n>recordSize||b[0]!=version||b[9]>maxLabel||n!=recordHeader+b[9]+bitmapSize)return false;
+ Record d{};d.used=true;std::memcpy(d.id,b+1,idSize);d.labelLength=b[9];
+ std::memcpy(d.label,b+recordHeader,d.labelLength);std::memcpy(d.bitmap,b+recordHeader+d.labelLength,bitmapSize);
+ if(!valid(d))return false;r=d;return true;
+}
+inline size_t page(const Record& r,uint8_t slot,uint8_t number,uint8_t* out,size_t cap){
+ if(!out||slot>=slots||number>parts||cap<pageSize||(number&&!r.used))return 0;
+ out[0]=version;out[1]=slot;out[2]=number;out[3]=r.used?1:0;
+ if(r.used)std::memcpy(out+4,r.id,idSize);else std::memset(out+4,0,idSize);
+ if(number){std::memcpy(out+pageHeader,r.bitmap+(number-1)*chunk,chunk);return pageSize;}
+ const uint8_t n=r.used?r.labelLength:0;out[pageHeader]=n;
+ if(n)std::memcpy(out+pageHeader+1,r.label,n);return pageHeader+1+n;
+}
+class Upload {
+ Record draft_{};uint8_t slot_=slots,mask_=0;uint32_t at_=0;
+public:
+ void clear(){slot_=slots;mask_=0;draft_={};}
+ void expire(uint32_t now){if(slot_<slots&&now-at_>=uploadTimeout)clear();}
+ bool begin(uint8_t slot,const uint8_t* id,const uint8_t* label,size_t n,uint32_t now){
+  if(slot>=slots||!id||!labelValid(label,n))return false;
+  clear();slot_=slot;at_=now;draft_.used=true;std::memcpy(draft_.id,id,idSize);draft_.labelLength=n;
+  if(n)std::memcpy(draft_.label,label,n);return true;
+ }
+ bool part(uint8_t slot,uint8_t index,const uint8_t* data,uint32_t now){
+  expire(now);if(slot>=slots||slot!=slot_||index>=parts||!data)return false;
+  uint8_t* out=draft_.bitmap+index*chunk;const uint8_t bit=1u<<index;
+  if(mask_&bit)return !std::memcmp(out,data,chunk);
+  std::memcpy(out,data,chunk);mask_|=bit;at_=now;return true;
+ }
+ const Record* complete(uint8_t slot,const uint8_t* id,uint32_t now){
+  expire(now);
+  if(!id||slot>=slots||slot!=slot_||mask_!=((1u<<parts)-1)||std::memcmp(id,draft_.id,idSize)||!valid(draft_))return nullptr;
+  return &draft_;
+ }
+};
+}
 inline bool valid(const Command& c){
  if(!c.id||c.ttl<1||c.ttl>60||c.length>maxText)return false;
  switch(c.op){
  case Ping:case Clear:case ResetProfile:return c.length==0&&c.duration==0;
  case SetProfile:{ProfileWire::Settings settings{};return c.duration==0&&ProfileWire::decode(c.payload,c.length,settings);}
+ case AssetBegin:return c.duration==0&&c.length>=1+AssetWire::idSize&&c.length<=1+AssetWire::idSize+AssetWire::maxLabel&&c.payload[0]<AssetWire::slots&&AssetWire::labelValid(c.payload+1+AssetWire::idSize,c.length-1-AssetWire::idSize);
+ case AssetChunk:return c.duration==0&&c.length==2+AssetWire::chunk&&c.payload[0]<AssetWire::slots&&c.payload[1]<AssetWire::parts;
+ case AssetCommit:return c.duration==0&&c.length==1+AssetWire::idSize&&c.payload[0]<AssetWire::slots;
+ case AssetShow:return c.length==1&&c.payload[0]<AssetWire::slots&&c.duration>=1&&c.duration<=30;
+ case AssetDelete:return c.duration==0&&c.length==1&&c.payload[0]<AssetWire::slots;
+ case AssetRead:return c.duration==0&&c.length==2&&c.payload[0]<AssetWire::slots&&c.payload[1]<=AssetWire::parts;
  case Action:case CollectiveAction:case ConfirmedAction:return c.length==1&&c.payload[0]>=1&&c.payload[0]<=12&&c.duration==0;
  case Mood:case ConfirmedMood:return c.length==1&&c.payload[0]<=11&&c.duration>=1&&c.duration<=30;
  case CollectiveText:case ConfirmedText:if(c.length>maxGroupText)return false;[[fallthrough]];

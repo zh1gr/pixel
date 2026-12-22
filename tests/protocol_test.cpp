@@ -31,6 +31,27 @@ static bool legacyValid(uint8_t type,uint16_t id){
 }
 int main(){
  {
+  namespace W=RemoteWire::AssetWire;
+  W::Record a{};a.used=true;memcpy(a.label,"Joy",4);a.labelLength=3;
+  for(unsigned i=0;i<W::bitmapSize;++i)a.bitmap[i]=uint8_t(i);W::digest(a.bitmap,a.id);
+  uint8_t buf[W::recordSize]{},page[W::pageSize]{};const size_t n=W::encode(a,buf,sizeof(buf));assert(n==237);
+  W::Record b{};assert(W::decode(buf,n,b)&&!memcmp(a.bitmap,b.bitmap,W::bitmapSize));
+  buf[n-1]^=1;assert(!W::decode(buf,n,b));buf[n-1]^=1;
+  assert(W::page(a,7,0,page,sizeof(page))==16&&page[0]==1&&page[1]==7&&page[2]==0&&page[3]==1&&page[12]==3&&!memcmp(page+4,a.id,8));
+  for(unsigned i=0;i<4;++i)assert(W::page(a,7,i+1,page,sizeof(page))==68&&!memcmp(page+12,a.bitmap+56*i,56));
+  W::Record empty{};assert(W::page(empty,0,0,page,sizeof(page))==13&&page[3]==0);assert(!W::page(empty,0,1,page,sizeof(page)));
+  W::Upload st;uint32_t now=0xfffffff0;assert(st.begin(7,a.id,(uint8_t*)a.label,a.labelLength,now));
+  assert(!st.complete(7,a.id,now+1));assert(st.part(7,3,a.bitmap+168,now+10));
+  assert(st.part(7,3,a.bitmap+168,now+20));assert(!st.part(7,3,a.bitmap,now+30));
+  assert(!st.part(6,0,a.bitmap,now+30));assert(st.part(7,0,a.bitmap,now+40));assert(st.part(7,2,a.bitmap+112,now+50));
+  assert(!st.complete(7,a.id,now+60));assert(st.part(7,1,a.bitmap+56,now+70));assert(st.complete(7,a.id,now+80));
+  st.expire(now+70000);assert(!st.complete(7,a.id,now+70000));
+  RemoteWire::Command c{};c.id=1;c.op=RemoteWire::AssetChunk;c.ttl=30;c.length=58;c.payload[0]=7;c.payload[1]=3;assert(RemoteWire::valid(c));c.payload[1]=4;assert(!RemoteWire::valid(c));c.payload[1]=3;c.length=57;assert(!RemoteWire::valid(c));
+  std::cout<<"PASS: asset format, hash, page read, complete-or-reject upload, duplicate/conflict, TTL rollover; golden hash ";
+  for(auto n:a.id)std::cout<<std::hex<<unsigned(n)<<" ";std::cout<<std::dec<<"\n";
+ }
+
+ {
   namespace W=RemoteWire::ProfileWire;
   W::Settings v{};v.language=3;v.mood=8;v.autoTraits=0;
   uint8_t values[6]={100,0,51,25,90,100};memcpy(v.traits,values,6);

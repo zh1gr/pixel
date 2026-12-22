@@ -32,6 +32,15 @@ struct Bounds {
  void setDrawColor(uint8_t v){color=v;}
 };
 int main(){
+ {
+  uint8_t pixels[RemoteWire::AssetWire::bitmapSize]{};pixels[0]=0x80;pixels[sizeof(pixels)-1]=1;
+  Bounds fullDraw;CustomFace::draw(fullDraw,Geometry{1000},pixels);
+  assert(fullDraw.minX==0&&fullDraw.maxX==127&&fullDraw.minY==0&&fullDraw.maxY==55);
+  for(unsigned i=0;i<sizeof(pixels);++i)pixels[i]=255;
+  for(int blend=0;blend<=1000;blend+=10){Geometry g{blend};Bounds b;CustomFace::draw(b,g,pixels);assert(b.minX>=0&&b.maxX<128&&b.minY==g.top()&&b.maxY==55);}
+  std::cout<<"PASS: custom bitmap MSB orientation, full 128x56, compact/transition bounds and footer isolation\n";
+ }
+
  Transition t(true);t.begin(1000);assert(t.geometry().expansion==full);
  assert(!t.titleReady());
  t.update(1010,true);assert(t.geometry().expansion==full);
