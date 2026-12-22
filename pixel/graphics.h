@@ -80,6 +80,25 @@ private:
 };
 }
 
+// Large six-digit pairing PIN, two groups of three. Drawn separately from
+// the face and footer; no dependency on extra font tables.
+namespace Pairing {
+template<class D> inline void drawDigits(D& d,uint32_t pin){
+ static constexpr uint8_t segments[10]={0x3f,0x06,0x5b,0x4f,0x66,0x6d,0x7d,0x07,0x7f,0x6f};
+ unsigned divisor=100000;
+ for(int i=0;i<6;++i){
+  const int x=7+i*18+(i>=3?6:0),y=22;
+  const uint8_t mask=segments[(pin/divisor)%10];divisor/=10;
+  if(mask&1)d.drawBox(x+3,y,10,3);
+  if(mask&2)d.drawBox(x+13,y+3,3,10);
+  if(mask&4)d.drawBox(x+13,y+15,3,10);
+  if(mask&8)d.drawBox(x+3,y+25,10,3);
+  if(mask&16)d.drawBox(x,y+15,3,10);
+  if(mask&32)d.drawBox(x,y+3,3,10);
+  if(mask&64)d.drawBox(x+3,y+13,10,3);
+ }
+}
+}
 // Bitmap pixels fit within the same face region as built-in expressions.
 // 64 x 28, row-major, MSB first. Uniform aspect ratio; no footer pixels.
 namespace CustomFace {
@@ -344,20 +363,16 @@ template<class D> inline void note(D& d,int x,int y){
 template<class D> inline void zed(D& d,int x,int y,int size){
  d.drawLine(x,y,x+size,y);d.drawLine(x+size,y,x,y+size);d.drawLine(x,y+size,x+size,y+size);
 }
-template<class D> inline void cup(D& d,int y,bool coffee,uint32_t age){
+template<class D> inline void cup(D& d,int y,uint32_t age){
  // Between the eyes, intentionally replacing the mouth while sipping.
  const int left=56,right=70, bottom=y+8;
  d.drawLine(left,y,right,y);
  d.drawLine(left,y,left+2,bottom);d.drawLine(right,y,right-2,bottom);
  d.drawLine(left+2,bottom,right-2,bottom);
- if(coffee){
-  d.drawLine(right,y+1,right+4,y+1);d.drawLine(right+4,y+1,right+4,y+5);d.drawLine(right+4,y+5,right-1,y+5);
-  int steam=int((age/150)%3);
-  d.drawLine(60,y-2-steam,59,y-5-steam);d.drawLine(65,y-3-steam,66,y-6-steam);
- }else{
-  int level=y+3+int((age/220)%3);d.drawHLine(left+2,level,11);
-  d.drawLine(61,y-3,63,y-6);d.drawLine(63,y-6,65,y-3);
- }
+ d.drawLine(right,y+1,right+4,y+1);d.drawLine(right+4,y+1,right+4,y+5);d.drawLine(right+4,y+5,right-1,y+5);
+ int steam=int((age/150)%3);
+ d.drawLine(60,y-2-steam,59,y-5-steam);d.drawLine(65,y-3-steam,66,y-6-steam);
+ d.drawHLine(54,bottom+1,20);
 }
 template<class D>
 inline void drawTo(D& out,Frame frame,uint8_t upperMask){
@@ -372,8 +387,8 @@ inline void drawTo(D& out,Frame frame,uint8_t upperMask){
  case Kind::Wave:mood=Mood::Happy;break;
  case Kind::Coffee:case Kind::Water:mood=Mood::Normal;openness=100-slow*13;mouth=false;break;
  case Kind::Stretch:mood=Mood::Happy;dx=slow-2;dy=-6+slow%3;openness=85-slow*10;talk=false;break;
- case Kind::Dance:mood=Mood::Excited;dx=quick*2-4;dy=-6+quick%3;break;
- case Kind::Music:mood=Mood::Happy;dx=slow-2;talk=false;break;
+ case Kind::Dance:mood=Mood::Excited;dx=quick*2-4;dy=-7+slow%3;talk=false;break;
+ case Kind::Music:mood=Mood::Sleep;dx=0;talk=false;break;
  case Kind::Think:mood=Mood::Skeptical;dx=-2;talk=false;break;
  case Kind::Celebrate:mood=Mood::Excited;dy=-6+quick%3;break;
  case Kind::Rest:mood=Mood::Sleep;talk=false;break;
@@ -396,8 +411,15 @@ inline void drawTo(D& out,Frame frame,uint8_t upperMask){
   d.drawLine(5,29,8,26);d.drawLine(4,26,6,24);
   break;
  }
- case Kind::Coffee:cup(d,45-slow,true,t);break;
- case Kind::Water:cup(d,45-slow,false,t);break;
+ case Kind::Coffee:cup(d,45-slow,t);break;
+ case Kind::Water:{
+  // Tall transparent glass, moving liquid level and single round droplet.
+  int y=38-slow;
+  d.drawLine(56,y,70,y);d.drawLine(56,y,59,y+15);d.drawLine(70,y,67,y+15);d.drawHLine(59,y+15,9);
+  d.drawHLine(58,y+6+slow/2,11);d.drawHLine(59,y+9+slow/2,9);
+  int drop=20+quick;d.drawLine(12,drop,9,drop+5);d.drawLine(12,drop,15,drop+5);d.drawDisc(12,drop+6,3);
+  break;
+ }
  case Kind::Stretch:{
   int y=31-slow;
   d.drawLine(5,45,11,y);d.drawLine(11,y,20,45);
@@ -406,8 +428,26 @@ inline void drawTo(D& out,Frame frame,uint8_t upperMask){
   d.drawLine(113,y+1,116,y-3);d.drawLine(116,y-3,119,y+1);
   break;
  }
- case Kind::Dance:note(d,5,24+quick);note(d,114,24-quick);break;
- case Kind::Music:note(d,7,24+slow);note(d,114,22+slow);break;
+ case Kind::Dance:{
+  // Bent moving arms and floor steps, no music-note silhouettes.
+  const bool left=(t/240)%2==0;
+  const int ly=left?21:32,ry=left?32:21;
+  d.drawLine(22,37,13,ly+6);d.drawLine(13,ly+6,6,ly);
+  d.drawDisc(6,ly,2);
+  d.drawLine(105,37,114,ry+6);d.drawLine(114,ry+6,121,ry);d.drawDisc(121,ry,2);
+  int step=left?2:0;
+  d.drawRBox(12+step,48,11,4,2);d.drawRBox(100-step,48,11,4,2);
+  d.drawHLine(4,42,6);d.drawHLine(118,41,6);
+  break;
+ }
+ case Kind::Music:{
+  // Headphone earcups and audio equalizer, calm face rather than dancing.
+  d.drawLine(19,34,19,26);d.drawLine(19,26,26,19);d.drawHLine(26,19,76);d.drawLine(101,19,108,26);d.drawLine(108,26,108,34);
+  d.drawRBox(15,33,9,13,3);d.drawRBox(104,33,9,13,3);
+  for(int i=0;i<4;++i){int h=3+((t/95+i*3)%7);d.drawBox(4+i*3,53-h,2,h);}
+  note(d,116,23+slow);
+  break;
+ }
  case Kind::Think:
   d.drawCircle(10,24,4);d.drawCircle(17,33,2);d.drawDisc(19,40,1);
   for(int i=0;i<=slow%3;++i)d.drawDisc(7+i*3,46,1);
@@ -416,10 +456,14 @@ inline void drawTo(D& out,Frame frame,uint8_t upperMask){
   sparkle(d,10,22+quick,3);sparkle(d,17,40-quick,2);sparkle(d,117,29-quick,3);
   d.drawDisc(5,45-quick,1);break;
  case Kind::NewYear:{
-  const int r=2+quick;
-  sparkle(d,11,27,r);sparkle(d,116,28,2+slow);
-  d.drawDisc(5+quick,44-slow,1);d.drawDisc(19-quick,38+slow,1);
-  d.drawLine(10,40,10,46);d.drawLine(116,37,116,43);
+  // Snowman + expanding fireworks; no fir tree.
+  d.drawCircle(12,43,7);d.drawCircle(12,30,5);d.drawBox(8,22,9,3);d.drawHLine(6,25,13);
+  d.drawDisc(10,29,1);d.drawDisc(14,29,1);d.drawLine(13,31,17,32);
+  d.drawDisc(12,40,1);d.drawDisc(12,45,1);
+  d.drawLine(5,40,2,35);d.drawLine(19,40,22,35);
+  const int r=2+quick; sparkle(d,116,27,r);
+  d.drawLine(116-r,27-r,116+r,27+r);d.drawLine(116+r,27-r,116-r,27+r);
+  d.drawDisc(109,38+slow,1);d.drawDisc(121,38-slow,1);
   break;
  }
  case Kind::Christmas:{
@@ -428,7 +472,10 @@ inline void drawTo(D& out,Frame frame,uint8_t upperMask){
   for(int i=0;i<3;++i){int y=25+i*6,w=3+i*2;d.drawLine(12,y,12-w,y+9);d.drawLine(12,y,12+w,y+9);d.drawLine(12-w,y+9,12+w,y+9);}
   d.drawLine(12,46,12,49);
   d.drawDisc(10+(slow%2)*4,36,1);d.drawDisc(7+quick,43,1);
-  sparkle(d,116,24+slow,2);d.drawDisc(110,35+quick,1);d.drawDisc(121,42-slow,1);
+  // Wrapped present with ribbon and bow.
+  d.drawBox(108,31,15,12);d.setDrawColor(0);d.drawBox(114,31,3,12);d.drawHLine(108,36,15);d.setDrawColor(1);
+  d.drawCircle(112,28,3);d.drawCircle(119,28,3);
+  sparkle(d,117,20+slow,1);
   break;
  }
  case Kind::Rest:zed(d,7,24-slow,5);zed(d,15,35-slow,4);break;

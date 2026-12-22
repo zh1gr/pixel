@@ -32,6 +32,10 @@ struct Bounds {
  void setDrawColor(uint8_t v){color=v;}
 };
 int main(){
+ for(unsigned pin:{100000u,123456u,888888u,987654u,999999u}){
+  Bounds b;Pairing::drawDigits(b,pin);assert(b.minX>=0&&b.maxX<128&&b.minY>=16&&b.maxY<56);
+ }
+ std::cout<<"PASS: six-digit PIN, three-plus-three layout within display bounds\n";
  {
   uint8_t pixels[RemoteWire::AssetWire::bitmapSize]{};pixels[0]=0x80;pixels[sizeof(pixels)-1]=1;
   Bounds fullDraw;CustomFace::draw(fullDraw,Geometry{1000},pixels);

@@ -508,7 +508,7 @@ int main(){
  // Confirmed group: no source/participant launch before COMMIT; known missing
  // participant cancels the group; loss after COMMIT is reported separately.
  {
-  auto model=[&](unsigned n,bool dense,uint8_t op,bool missing,bool loseCommit,bool selectiveLoss,bool wrap){
+  auto model=[&](unsigned n,bool dense,uint8_t op,bool missing,bool loseCommit,bool selectiveLoss,bool wrap,bool loseInitialReady=false){
    constexpr unsigned max=25;
    Confirmed::Session g[max];uint8_t mac[max][6]{},members[max][6]{};unsigned count=0;
    uint32_t nextTx[max]{},launched[max]{};unsigned frames=0;
@@ -539,6 +539,7 @@ int main(){
        nextTx[i]=t+ConfirmedWire::holdMs+ConfirmedWire::gapMs;
        for(unsigned j=0;j<n;++j)if(i!=j&&(dense||i+1==j||j+1==i)){
         if(loseCommit&&j==n-1&&f.type==ConfirmedWire::Commit)continue;
+        if(loseInitialReady&&f.type==ConfirmedWire::Ready&&f.round<2)continue;
         if(selectiveLoss&&++frames%9==0)continue;
         air.push_back({f,j,t+50});
        }
@@ -553,18 +554,22 @@ int main(){
     }
    }
    auto r=g[0].report(base+80000);
-   if(missing){assert(r.phase==Confirmed::Aborted&&r.ready<count);for(unsigned i=0;i<n;++i)assert(!launched[i]);}
+   if(missing){assert(r.phase==Confirmed::Aborted&&r.ready<count);uint8_t absent[48][6]{};assert(g[0].missingReady(absent,48)==count-r.ready);assert(!memcmp(absent[0],mac[n-1],6));for(unsigned i=0;i<n;++i)assert(!launched[i]);}
    else{
     assert(r.phase==Confirmed::Started&&r.ready==count);
     if(loseCommit)assert(r.acked<count);else assert(r.acked==count);
     uint32_t first=UINT32_MAX,last=0;
     for(unsigned i=0;i<n;++i){if(loseCommit&&i==n-1){assert(!launched[i]);continue;}assert(launched[i]);first=std::min(first,launched[i]);last=std::max(last,launched[i]);}
     assert(last-first<=1500);
+    if(!missing&&!loseCommit&&!selectiveLoss&&!wrap&&!loseInitialReady&&n==4&&op==RemoteWire::ConfirmedAction)assert(last<20000);
    }
    std::cout<<"PASS: confirmed "<<n<<" nodes op="<<unsigned(op)<<" ready="<<unsigned(r.ready)<<"/"<<count<<" ack="<<unsigned(r.acked)<<" phase="<<unsigned(r.phase)<<"\n";
   };
   model(4,false,RemoteWire::ConfirmedAction,false,false,false,false);
   model(4,false,RemoteWire::ConfirmedText,false,false,false,true);
+  model(4,false,RemoteWire::ConfirmedAction,false,false,false,false,true);
+  model(4,true,RemoteWire::ConfirmedAction,false,false,false,false,true);
+  static_assert(ConfirmedWire::prepareMs(ConfirmedWire::Text,48,48)+ConfirmedWire::commitMs(48)<=ConfirmedWire::maxLeadMs);
   model(4,false,RemoteWire::ConfirmedMood,false,false,true,false);
   model(4,false,RemoteWire::ConfirmedAction,true,false,false,false);
   model(4,false,RemoteWire::ConfirmedAction,false,true,false,false);

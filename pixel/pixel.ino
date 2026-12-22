@@ -179,7 +179,23 @@ void loop(){
  const char* groupTitle=social.groupTitle();
  const char* remoteText=collectiveView.active()?collectiveView.message():remoteView.message();
  const char* collectiveTitle=activity.running()?nullptr:social.collectiveTitle();
- const char* title=appMessage?appMessage:(socialMessage?socialMessage:(groupTitle?groupTitle:(remoteText?remoteText:(behavior.phrase?behavior.phrase:collectiveTitle))));
+ const char* holiday=nullptr;
+ if(activity.running()){
+  const auto k=activity.current().kind;
+  if(k==Action::Kind::NewYear||k==Action::Kind::Christmas){
+   const bool ny=k==Action::Kind::NewYear;
+   switch(Profile::language){
+    case Language::Russian:holiday=ny?"Новый год":"Рождество";break;
+    case Language::Spanish:holiday=ny?"Año Nuevo":"Navidad";break;
+    case Language::Kazakh:holiday=ny?"Жаңа жыл":"Рождество";break;
+    default:holiday=ny?"New Year":"Christmas";break;
+   }
+  }
+ }
+ // The group title/content wins over any stale autonomous text. The PIN is
+ // handled as a separate full display after the frame limiter.
+ const char* title=social.collectiveBusy()?(holiday?holiday:(remoteText?remoteText:collectiveTitle)):
+  (holiday?holiday:(appMessage?appMessage:(socialMessage?socialMessage:(groupTitle?groupTitle:(remoteText?remoteText:behavior.phrase)))));
  const bool hasTitle=title&&*title;
  // Activities without a title still use a compact, protected drawing area.
  // The recovery stage lets the face expand smoothly back to the idle layout.
@@ -195,10 +211,14 @@ void loop(){
  int contrast=Power::contrast(sleeping);
  if(contrast!=lastContrast){d.setContrast(contrast);lastContrast=contrast;}
  d.clearBuffer();
+ if(const uint32_t pin=social.remotePinCode()){
+  Screen::drawPairing(pin);Screen::footer(social.id(),nullptr,social.count(),now);
+  d.sendBuffer();Power::idle();return;
+ }
  const bool showTitle=hasTitle&&layout.titleReady();
- const char* peer=showTitle&&!appMessage&&socialMessage?social.messagePeer(now):nullptr;
+ const char* peer=showTitle&&!holiday&&!social.collectiveBusy()&&!appMessage&&socialMessage?social.messagePeer(now):nullptr;
  int affinity=peer?social.messageAffinity(now):0;
- char activityPeer[10]{};
+ char activityPeer[AliasWire::maxName+3]{};
  bool groupIndicator=false;
  if(layout.titleReady()&&((social.groupBusy()&&!peer)||(activity.compact(now)&&activity.current().origin==Action::Origin::Group))){
   unsigned participants=social.groupBusy()?social.groupCount():activity.current().participants;
@@ -218,7 +238,7 @@ void loop(){
  // (local activity following agreement, not a guarantee of synchronized time).
  if(!peer&&layout.titleReady()&&activity.compact(now)&&activity.current().origin==Action::Origin::Dialogue){
   const auto& intent=activity.current();
-  snprintf(activityPeer,sizeof(activityPeer),"= %02X%02X%02X",intent.peer[3],intent.peer[4],intent.peer[5]);
+  social.formatPeer(activityPeer,sizeof(activityPeer),intent.peer,'=',now);
   peer=activityPeer;affinity=social.peerAffinity(intent.peer);
  }
  const auto geometry=layout.geometry();
@@ -232,8 +252,7 @@ void loop(){
  else Face::draw(geometry,visibleMood,sleeping?0:animation.x,faceY,animation.openness,now,showTitle);
  d.setMaxClipWindow();
  if(peer&&!groupIndicator)Screen::relationship(affinity);
- char pairing[16]{};
- Screen::footer(social.remotePinText(pairing,sizeof(pairing))?pairing:social.name(),peer,social.count(),now);
+ Screen::footer(social.name(now),peer,social.count(),now);
  d.sendBuffer();
  Power::idle();
 }

@@ -97,6 +97,11 @@ inline void relationship(int affinity){
  else{oled.drawHLine(x+1,y+2,7);oled.drawHLine(x+1,y+6,7);}
  oled.setMaxClipWindow();
 }
+inline void drawPairing(uint32_t pin){
+ oled.setMaxClipWindow();oled.clearBuffer();oled.setFont(u8g2_font_5x7_tf);
+ oled.drawStr(56,11,"PIN");
+ Pairing::drawDigits(oled,pin);
+}
 inline void footer(const char* name,const char* peer,unsigned count,uint32_t now){
  smallFont=true;oled.setFont(u8g2_font_5x7_tf);
  int peerWidth=peer&&*peer?min(44,textWidth(peer)):0;

@@ -12,7 +12,7 @@
 #include "protocol.h"
 
 // Personal settings: see Profile::name, language, appMode below.
-namespace Firmware { constexpr char version[]="0.6.7.1"; constexpr uint8_t major=0,minor=6,patch=7,build=1; }
+namespace Firmware { constexpr char version[]="0.6.7.3"; constexpr uint8_t major=0,minor=6,patch=7,build=3; }
 // 0 = monochrome (C3 production); 1 = older yellow/blue OLED.
 #ifndef PIXEL_PANEL_YELLOW_BLUE
 #define PIXEL_PANEL_YELLOW_BLUE 0

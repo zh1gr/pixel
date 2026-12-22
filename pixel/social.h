@@ -103,7 +103,7 @@ class Social {
  static constexpr uint8_t Heartbeat=Protocol::Heartbeat, Question=Protocol::Question, Answer=Protocol::Answer, Ack=Protocol::Ack;
  using Packet=Protocol::Packet;
  using Event=Protocol::Frame;
- struct Peer { uint8_t mac[6]; uint32_t seen,accounted,directSeen,meshSeen; bool used,direct,mesh; uint8_t links; };
+ struct Peer { uint8_t mac[6]; uint32_t seen,accounted,directSeen,meshSeen; bool used,direct,mesh; uint8_t links; AliasWire::Cache alias; };
  struct Received {Event frame;bool direct,mesh;uint8_t links;};
  static inline QueueHandle_t inbox=nullptr;
  Peer peers[48]{};
@@ -114,7 +114,7 @@ class Social {
  Dialogue::History history;
  uint32_t transaction=0, serialId=0, retryAt=0, deadline=0, statsAt=0;
  uint32_t tx=0,rx=0,retries=0,lost=0,completed=0;
- bool deferredAnswer=false,meshDialogue=false;
+ bool deferredAnswer=false,deferredOutgoing=false,replyAcked=false,meshDialogue=false;
  bool answering=false, acking=false, questionShown=false;
  struct Seen { uint8_t mac[6]; uint32_t id; bool used; };
  Seen seen[48]{}; unsigned seenPos=0;
@@ -122,8 +122,8 @@ class Social {
  void remember(const uint8_t* mac,uint32_t id){auto &v=seen[seenPos++%48];memcpy(v.mac,mac,6);v.id=id;v.used=true;}
  bool active() const{return pending||waiting||answering||acking||deferredAnswer;}
 
- uint32_t nextSend=0,nextTalk=0,noticeAt=0,noticeDuration=0,replyAt=0;
- static constexpr uint32_t receiveWaitMs=12000, replyPauseMs=350;
+ uint32_t nextSend=0,nextTalk=0,noticeAt=0,noticeDuration=0;
+ static constexpr uint32_t receiveWaitMs=12000;
  uint32_t questionWait(uint16_t id,bool mesh){
   // The other device may use another locale; preserve its entire reading time.
   uint32_t read=0;
@@ -131,6 +131,10 @@ class Social {
    uint32_t t=Screen::readingTime(Catalog::text(id,static_cast<Language>(i)),10000,true);
    if(t>read)read=t;
   }
+  // A PN-capable peer answers while displaying the question. Mixed old
+  // firmware retains the original full-read + transport allowance.
+  const auto* peer=findPeer(partner);
+  if(peer&&peer->alias.ready&&millis()-peer->alias.updated<AliasWire::cacheMs){const uint32_t budget=mesh?27000:18000;return read+700>budget?read+700:budget;}
   return read+(mesh?28000:18000);
  }
  bool noticeActive(uint32_t now) const{return notice[0]&&now-noticeAt<noticeDuration;}
@@ -146,9 +150,9 @@ class Social {
   case Language::Kazakh:return "Жауап жоқ";
   default:return "No reply";
  }}
- char noticePeer[10]{};
+ char noticePeer[AliasWire::maxName+3]{};
  uint8_t noticeMac[6]{};
- char notice[128]{},identity[20]="PIXEL";
+ char notice[128]{},identity[20]="PIXEL",deviceId[7]{};
  uint16_t noticePhrase=0; uint32_t noticeToken=0;
  Action::Intent agreedActivity{},groupActivity{};
  Group::Session group;
@@ -202,6 +206,12 @@ class Social {
  struct ConfirmedEvent {ConfirmedWire::Frame frame;uint32_t receivedAt;};
  static inline QueueHandle_t confirmedInbox=nullptr;
  Confirmed::Session confirmed;
+ struct AliasEvent {AliasWire::Frame frame;uint32_t at;};
+ static inline QueueHandle_t aliasInbox=nullptr;
+ struct AliasRelay {AliasWire::Frame frame{};uint32_t at=0,readyAt=0;bool used=false;};
+ AliasRelay aliasRelay[24]{};
+ uint32_t nextAliasAt=0,nextAliasRelayAt=0,aliasHash=0;
+ uint8_t aliasPart=0,aliasBurst=0;
  bool collectivePlaying=false;uint32_t collectiveReleaseAt=0;
  Mesh::Router router;
  uint32_t meshBoot=1,nextMeshPresence=0,meshHoldUntil=0,meshNextAt=0,lastGroupAt=0;
@@ -293,7 +303,7 @@ class Social {
   if(!remoteInfo)return;
   const uint8_t caps=remoteCaps(),total=uint8_t(count()),direct=uint8_t(directCount());
   remoteSnapshot.store(uint32_t(total)|(uint32_t(direct)<<8)|(uint32_t(caps)<<16));
-  uint8_t bytes[RemoteWire::assetInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
+  uint8_t bytes[RemoteWire::groupTimingInfoSize]{RemoteWire::version,Firmware::major,Firmware::minor,Firmware::patch,Firmware::build};
   memcpy(bytes+5,own,6);bytes[11]=total;bytes[12]=direct;bytes[13]=caps;bytes[14]=uint8_t(Profile::language);
   bytes[15]=uint8_t(Power::thermal);
   if(confirmedInbox){
@@ -302,8 +312,9 @@ class Social {
    Protocol::write16(bytes+21,r.seconds);Protocol::write32(bytes+23,r.request);
   }
   if(remoteProfile)bytes[27]=1;
-  if(remoteAsset&&Assets::ready){bytes[28]=RemoteWire::AssetWire::slots;bytes[29]=Assets::occupied();remoteInfo->setValue(bytes,sizeof(bytes));}
-  else remoteInfo->setValue(bytes,remoteProfile?RemoteWire::profileInfoSize:confirmedInbox?RemoteWire::extendedInfoSize:RemoteWire::infoSize);
+  if(remoteAsset&&Assets::ready){bytes[28]=RemoteWire::AssetWire::slots;bytes[29]=Assets::occupied();}
+  if(confirmedInbox){bytes[30]=ConfirmedWire::timingVersion;remoteInfo->setValue(bytes,sizeof(bytes));}
+  else remoteInfo->setValue(bytes,remoteAsset&&Assets::ready?RemoteWire::assetInfoSize:remoteProfile?RemoteWire::profileInfoSize:RemoteWire::infoSize);
  }
  void refreshRemoteProfile(){
   if(!remoteProfile)return;
@@ -330,7 +341,7 @@ class Social {
   auto* service=remoteServer->createService(RemoteWire::service);if(!service)return false;
   auto* cmd=service->createCharacteristic(RemoteWire::command,NIMBLE_PROPERTY::WRITE|NIMBLE_PROPERTY::WRITE_ENC|NIMBLE_PROPERTY::WRITE_AUTHEN,RemoteWire::maxSize);
   remoteReceipt=service->createCharacteristic(RemoteWire::receipt,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN|NIMBLE_PROPERTY::NOTIFY,RemoteWire::receiptSize);
-  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::assetInfoSize);
+  remoteInfo=service->createCharacteristic(RemoteWire::info,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::groupTimingInfoSize);
   remoteProfile=service->createCharacteristic(RemoteWire::profile,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::ProfileWire::maxSize);
   if(Assets::ready)remoteAsset=service->createCharacteristic(RemoteWire::asset,NIMBLE_PROPERTY::READ|NIMBLE_PROPERTY::READ_ENC|NIMBLE_PROPERTY::READ_AUTHEN,RemoteWire::AssetWire::pageSize);
   if(!cmd||!remoteReceipt||!remoteInfo)return false;
@@ -444,6 +455,23 @@ class Social {
  }
 
 
+ // Reconfigure the passive scanner only when the priority state changes.
+ // Keep 20% outside G2; use 50% during a bounded handshake if thermally normal.
+ uint16_t scanWindow=20;uint32_t scanRetryAt=0;
+ void updateGroupScan(uint32_t now){
+  const bool ackGrace=confirmed.phase()==Confirmed::Started&&int32_t(now-confirmed.startAt())<3000;
+  const uint16_t want=(confirmed.busy()||confirmed.hasTx(now)||ackGrace)&&Power::thermal==Power::Thermal::Normal?50:20;
+  auto* scan=NimBLEDevice::getScan();if(!scan)return;
+  if(scanRetryAt&&!due(now,scanRetryAt))return;
+  scanRetryAt=now+2000;
+  if(scanWindow==want&&scan->isScanning())return;
+  scan->setWindow(want);
+  if(scan->start(0,false,true)){scanWindow=want;Serial.printf("[CONFIRMED] scan=%u%%\n",unsigned(want));return;}
+  Serial.println("[CONFIRMED] scan reconfigure failed; restore 20%");
+  scan->setWindow(20);
+  if(scan->start(0,false,true))scanWindow=20;
+  else Serial.println("[RADIO] scan restart failed; retry scheduled");
+ }
  uint16_t sequence=0;
  NimBLEAdvertising* advertising=nullptr;
  bool groupAdvertised=false;
@@ -464,7 +492,9 @@ class Social {
    GroupTextEvent t{};t.receivedAt=g.receivedAt;
    if(textInbox&&GroupTextWire::decode(bytes,data.size(),t.frame,Profile::collectiveKey)){xQueueSend(textInbox,&t,0);return;}
    ConfirmedEvent g2{};g2.receivedAt=millis();
-   if(confirmedInbox&&ConfirmedWire::decode(bytes,data.size(),g2.frame,Profile::collectiveKey))xQueueSend(confirmedInbox,&g2,0);
+   if(confirmedInbox&&ConfirmedWire::decode(bytes,data.size(),g2.frame,Profile::collectiveKey)){xQueueSend(confirmedInbox,&g2,0);return;}
+   AliasEvent a{};a.at=g.receivedAt;
+   if(aliasInbox&&AliasWire::decode(bytes,data.size(),a.frame))xQueueSend(aliasInbox,&a,0);
   }
  };
  static inline ScanCallbacks scanCallbacks;
@@ -518,12 +548,15 @@ class Social {
    }
   }
  }
- void preemptSocialForCollective(uint32_t now){
+ void cancelDialogue(uint32_t now){
   if(active()&&transaction)remember(partner,transaction);
-  if(active()||group.busy()||noticeActive(now))Serial.println("[COLLECTIVE] interrupted previous social event");
-  pending=waiting=answering=acking=deferredAnswer=questionShown=false;
+  pending=waiting=answering=acking=deferredAnswer=deferredOutgoing=replyAcked=questionShown=false;
   notice[0]=noticePeer[0]=0;noticePhrase=0;noticeDuration=0;
-  agreedActivity={};groupActivity={};group.cancel();
+  agreedActivity={};nextSend=now;router.cancelOwnSocial();
+ }
+ void preemptSocialForCollective(uint32_t now){
+  if(active()||group.busy()||noticeActive(now))Serial.println("[COLLECTIVE] interrupted previous social event");
+  cancelDialogue(now);groupActivity={};group.cancel();
   // Do not overwrite an in-flight mesh radio dwell; stale local advertising
   // will be replaced by the high-priority collective or next heartbeat.
   groupAdvertised=false;baseSent=false;
@@ -548,11 +581,23 @@ class Social {
   confirmed.tick(now);
   if(wasConfirmed&&!confirmed.busy()){resumeAfterCollective(now);Serial.println("[CONFIRMED] timeout/abort");}
   if(prior!=confirmed.phase()){
+   refreshRemoteInfo();
    const auto r=confirmed.report(now);Serial.printf("[CONFIRMED] phase=%u ready=%u/%u ack=%u\n",r.phase,r.ready,r.expected,r.acked);
+   if(r.phase==Confirmed::Aborted){
+    uint8_t missing[48][6]{};const unsigned n=confirmed.missingReady(missing,48);
+    for(unsigned i=0;i<n;++i)Serial.printf("[CONFIRMED] missing READY: %02X%02X%02X\n",missing[i][3],missing[i][4],missing[i][5]);
+   }
   }
   ConfirmedEvent g2{};
   for(unsigned i=0;confirmedInbox&&i<64&&xQueueReceive(confirmedInbox,&g2,0)==pdTRUE;++i){
-   const bool before=confirmed.busy();
+   const bool before=confirmed.busy();const auto reportBefore=confirmed.report(now);
+   // We may hear a partner's READY/ACK even when the corresponding PREPARE
+   // was lost locally. Do not keep waiting for a peer that is now in another
+   // group. This does not claim participation or manufacture READY.
+   if(waiting&&int32_t(now-g2.receivedAt)<=1500&&MeshWire::equal(g2.frame.sender,partner)&&
+      (g2.frame.type==ConfirmedWire::Ready||g2.frame.type==ConfirmedWire::Ack||g2.frame.type==ConfirmedWire::Commit)){
+    cancelDialogue(now);schedule(now);Serial.println("[DIALOG] partner joined confirmed group; stop waiting");
+   }
    const bool allow=!collectivePlaying&&!collective.busy()&&!groupText.busy()&&Power::thermal!=Power::Thermal::Hot;
    // Even if autonomous dialogue/actor is occupied, the first valid PREPARE reserves it.
    if(confirmed.receive(g2.frame,now,g2.receivedAt,allow)&&!before&&confirmed.busy()){
@@ -560,6 +605,11 @@ class Social {
     Serial.printf("[CONFIRMED] prepare id=%lu\n",(unsigned long)g2.frame.id);
    }
    if(before&&!confirmed.busy()){resumeAfterCollective(now);Serial.println("[CONFIRMED] cancelled");}
+   const auto reportAfter=confirmed.report(now);
+   if(reportAfter.request&&(reportAfter.ready!=reportBefore.ready||reportAfter.acked!=reportBefore.acked||reportAfter.phase!=reportBefore.phase)){
+    Serial.printf("[CONFIRMED] phase=%u READY=%u/%u ACK=%u\n",reportAfter.phase,reportAfter.ready,reportAfter.expected,reportAfter.acked);
+    refreshRemoteInfo();
+   }
   }
   CollectiveEvent c{};
   for(unsigned i=0;i<24&&xQueueReceive(collectiveInbox,&c,0)==pdTRUE;++i){
@@ -589,7 +639,7 @@ class Social {
    if(!confirmed.take(now,g2))return;
    uint8_t bytes[ConfirmedWire::size];NimBLEAdvertisementData data;
    if(!ConfirmedWire::encode(g2,bytes,sizeof(bytes),Profile::collectiveKey)||!data.setManufacturerData(std::string(reinterpret_cast<const char*>(bytes),sizeof(bytes))))return;
-   groupAdvertised=false;if(!publishBLE(data,false,true))return;
+   groupAdvertised=false;if(!publishBLE(data,false,true)){Serial.printf("[CONFIRMED] TX failed type=%u round=%u\n",g2.type,g2.round);return;}
    meshOnAir=true;meshClock=true;
    const uint32_t remaining=uint32_t(g2.remaining)*10;
    meshHoldUntil=now+(remaining&&remaining<ConfirmedWire::holdMs?remaining:ConfirmedWire::holdMs);
@@ -623,6 +673,55 @@ class Social {
   meshNextAt=meshHoldUntil+CollectiveWire::gapMs;
   Serial.printf("[COLLECTIVE] %s id=%lu wave=%u hops=%u remaining=%u\n",f.hops?"relay":"TX",(unsigned long)f.id,f.wave,f.hops,f.remaining);
  }
+ void receiveAliases(uint32_t now){
+  AliasEvent e{};for(unsigned i=0;aliasInbox&&i<32&&xQueueReceive(aliasInbox,&e,0)==pdTRUE;++i){
+   auto& f=e.frame;if(int32_t(now-e.at)>4000||MeshWire::equal(f.mac,own))continue;
+   // Suppress a pending duplicate when another node has already relayed it.
+   for(auto& r:aliasRelay)if(r.used&&MeshWire::equal(r.frame.mac,f.mac)&&r.frame.hash==f.hash&&r.frame.index==f.index&&f.hops>=r.frame.hops)r.used=false;
+   auto* peer=findPeer(f.mac);if(!peer||(f.hops&&peer->direct))continue;
+   bool forward=false;
+   if(peer->alias.ingest(f,now,forward))Serial.printf("[NAME] %02X%02X%02X = %s\n",f.mac[3],f.mac[4],f.mac[5],peer->alias.name);
+   if(!forward||!meshInbox)continue;
+   // Bounded best-effort forwarding; never create a neighbor from metadata.
+   AliasRelay* slot=nullptr;
+   for(auto& r:aliasRelay){
+    if(r.used&&MeshWire::equal(r.frame.mac,f.mac)){
+     if(r.frame.hash!=f.hash)r.used=false;
+     else if(r.frame.index==f.index){slot=&r;break;}
+    }
+    if((!r.used||now-r.at>30000)&&!slot)slot=&r;
+   }
+   if(slot){++f.hops;*slot={f,now,now+uint32_t(random(400,1801)),true};}
+  }
+ }
+ void updateAliases(uint32_t now){
+  if(!aliasInbox||Power::thermal!=Power::Thermal::Normal||active()||group.busy()||collectiveBusy()||urgentPending(now)
+   ||!radioFree(now)||meshWantsRadio(now)||(meshClock&&!due(now,meshNextAt))||(baseSent&&now-lastBaseAt<1200))return;
+  const auto& profile=Profile::settings;
+  const uint32_t h=AliasWire::hash(reinterpret_cast<const uint8_t*>(profile.name),profile.nameLength);
+  if(h!=aliasHash){aliasHash=h;aliasPart=0;aliasBurst=2;nextAliasAt=now;}
+  AliasWire::Frame f{};AliasRelay* relay=nullptr;bool local=due(now,nextAliasAt);
+  if(local)f=AliasWire::make(own,profile.name,profile.nameLength,aliasPart);
+  else if(due(now,nextAliasRelayAt)){
+   for(auto& r:aliasRelay)if(r.used){
+    if(now-r.at>30000){r.used=false;continue;}
+    if(due(now,r.readyAt)&&(!relay||int32_t(r.at-relay->at)<0))relay=&r;
+   }
+   if(relay)f=relay->frame;
+  }
+  if(!local&&!relay)return;
+  uint8_t bytes[AliasWire::size];NimBLEAdvertisementData data;
+  if(!AliasWire::encode(f,bytes,sizeof(bytes))||!data.setManufacturerData(std::string(reinterpret_cast<const char*>(bytes),sizeof(bytes))))return;
+  groupAdvertised=false;
+  if(!publishBLE(data,false,true)){if(local)nextAliasAt=now+2000;else nextAliasRelayAt=now+3000;return;}
+  meshOnAir=true;meshClock=true;meshHoldUntil=now+1000;meshNextAt=now+1150;
+  if(local){
+   if(++aliasPart>=AliasWire::parts(profile.nameLength)){
+    aliasPart=0;if(aliasBurst)--aliasBurst;
+    nextAliasAt=now+(aliasBurst?random(5000,9001):random(25000,40001));
+   }else nextAliasAt=now+random(1800,2601);
+  }else{relay->used=false;nextAliasRelayAt=now+3500;}
+ }
  bool meshWantsRadio(uint32_t now){
   return meshInbox&&radioFree(now)&&(!meshClock||due(now,meshNextAt))&&router.available(now);
  }
@@ -652,7 +751,7 @@ class Social {
  }
  void show(uint16_t phraseId,uint32_t now,uint32_t duration=0){const char* text=Catalog::text(phraseId);noticePhrase=phraseId;++noticeToken;noticePeer[0]=0;snprintf(notice,sizeof(notice),"%s",text);noticeAt=now;noticeDuration=duration?duration:Screen::readingTime(notice);Serial.println(notice);}
  void showDialog(uint16_t phraseId,const uint8_t* mac,bool outgoing,uint32_t now,uint32_t duration=0){
-  show(phraseId,now,duration);memcpy(noticeMac,mac,6);snprintf(noticePeer,sizeof(noticePeer),"%c %02X%02X%02X",outgoing?'>':'<',mac[3],mac[4],mac[5]);
+  show(phraseId,now,duration);memcpy(noticeMac,mac,6);formatPeer(noticePeer,sizeof(noticePeer),mac,outgoing?'>':'<',now);
  }
  void presence(uint16_t phraseId,const uint8_t* mac,uint32_t now){showDialog(phraseId,mac,false,now);}
  bool send(uint8_t type,uint16_t d=0,const uint8_t* target=nullptr,uint32_t id=0){
@@ -664,7 +763,7 @@ class Social {
    if(lastTxId!=id||lastTxType!=type){lastTxId=id;lastTxType=type;lastTxCount=0;}
    ++lastTxCount;
    // Direct v4 is always transmitted. Add mesh fallback on retries, or immediately for indirect peers.
-   if(!directPeer(target,now)||meshDialogue||(type==Question?lastTxCount%5==0:lastTxCount%3==0))
+   if(!directPeer(target,now)||meshDialogue||(type==Question?lastTxCount%2==0:lastTxCount%3==0))
     router.submit(MeshWire::fromPacket(f,++meshSequence),now);
   }
   uint8_t bytes[Protocol::bleSize];
@@ -685,9 +784,10 @@ class Social {
  void resumeAfterCollective(uint32_t now){nextTalk=now+random(2500,6501);scheduleGroup(now);nextSend=now;}
 public:
  bool begin(){
-  esp_read_mac(own,ESP_MAC_WIFI_STA);snprintf(identity,sizeof(identity),"PIXEL %02X%02X%02X",own[3],own[4],own[5]);Serial.printf("ID: %s\n",identity);
+  esp_read_mac(own,ESP_MAC_WIFI_STA);snprintf(deviceId,sizeof(deviceId),"%02X%02X%02X",own[3],own[4],own[5]);snprintf(identity,sizeof(identity),"PIXEL %02X%02X%02X",own[3],own[4],own[5]);Serial.printf("ID: %s\n",identity);
   inbox=xQueueCreate(64,sizeof(Received));if(!inbox)return false;
 #if PIXEL_USE_BLE
+  aliasInbox=xQueueCreate(32,sizeof(AliasEvent));if(!aliasInbox)Serial.println("[NAME] queue unavailable");
   if(meshEnabled()){meshInbox=xQueueCreate(64,sizeof(MeshEvent));if(meshInbox){router.begin(own);meshBoot=esp_random();if(!meshBoot)meshBoot=1;nextMeshPresence=millis()+random(1000,4001);}else Serial.println("[MESH] queue unavailable; direct only");}
   if(Profile::collectiveEvents&&Profile::contextualActions&&meshInbox){
    collectiveInbox=xQueueCreate(24,sizeof(CollectiveEvent));
@@ -732,7 +832,13 @@ public:
  }
  unsigned collectiveCountdown(uint32_t now) const{
 #if PIXEL_USE_BLE
-  if(confirmed.busy()&&int32_t(confirmed.startAt()-now)>0)return unsigned((confirmed.startAt()-now+999)/1000);
+  if(confirmed.busy()){
+   // Follower does not know the owner's PREPARE cutoff: display WAIT
+   // until COMMIT, then show the actual common launch countdown.
+   if(confirmed.phase()==Confirmed::Preparing&&!confirmed.isOwner())return 0;
+   uint32_t end=confirmed.phaseDeadline();
+   if(int32_t(end-now)>0)return unsigned((end-now+999)/1000);
+  }
   if(textInbox&&groupText.busy()&&int32_t(groupText.startAt()-now)>0)return unsigned((groupText.startAt()-now+999)/1000);
   if(collectiveInbox&&collective.busy()&&int32_t(collective.startAt()-now)>0)
    return unsigned((collective.startAt()-now+999)/1000);
@@ -827,7 +933,7 @@ public:
  }
  bool takeCollectiveText(uint32_t now,bool idle,RemoteWire::Command& c){
 #if PIXEL_USE_BLE
-  const bool available=idle&&!dialogueOrGroupBusy()&&!message(now);
+  const bool available=idle;
   if(confirmed.launch(now,available,RemoteWire::Mood,c)){
    collectivePlaying=true;collectiveReleaseAt=now+uint32_t(c.duration)*1000+1000;
    return true;
@@ -847,12 +953,12 @@ public:
  Action::Intent takeCollectiveActivity(uint32_t now,bool idle){
 #if PIXEL_USE_BLE
   RemoteWire::Command g2{};
-  if(confirmed.launch(now,idle&&!dialogueOrGroupBusy()&&!message(now),RemoteWire::Action,g2)){
+  if(confirmed.launch(now,idle,RemoteWire::Action,g2)){
    Action::Intent intent{};intent.kind=static_cast<Action::Kind>(g2.payload[0]);intent.origin=Action::Origin::Collective;intent.transaction=g2.id;
    memcpy(intent.peer,confirmed.leader(),6);collectivePlaying=true;collectiveReleaseAt=now+Action::lifetime(intent.kind)+1000;return intent;
   }
   CollectiveWire::Frame f{};
-  if(collectiveInbox&&collective.launch(now,idle&&!dialogueOrGroupBusy()&&!message(now),f)){
+  if(collectiveInbox&&collective.launch(now,idle,f)){
    Action::Intent intent{};intent.kind=static_cast<Action::Kind>(f.action);intent.origin=Action::Origin::Collective;intent.transaction=f.id;
    memcpy(intent.peer,f.origin,6);
    collectivePlaying=true;collectiveReleaseAt=now+Action::lifetime(intent.kind)+1000;
@@ -868,7 +974,17 @@ public:
  uint8_t groupCount() const{return group.participants();}
  const char* groupTitle() const{return group.busy()?Catalog::text(group.question()):nullptr;}
  Action::Intent takeGroupActivity(){auto value=groupActivity;groupActivity={};return value;}
- const char* name() const{return Profile::settings.nameLength?Profile::settings.name:identity;}
+ const char* name(uint32_t now) const{
+  // Named devices periodically show their unchanged six-character ID.
+  return Profile::settings.nameLength?(now%30000<5000?deviceId:Profile::settings.name):identity;
+ }
+ const char* id() const{return deviceId;}
+ void formatPeer(char* out,size_t n,const uint8_t* mac,char arrow,uint32_t now)const{
+  for(const auto& p:peers)if(p.used&&MeshWire::equal(p.mac,mac)){
+   if(const char* alias=p.alias.get(now)){snprintf(out,n,"%c %s",arrow,alias);return;}break;
+  }
+  snprintf(out,n,"%c %02X%02X%02X",arrow,mac[3],mac[4],mac[5]);
+ }
  const char* message(uint32_t now) const{return noticeActive(now)?notice:(waiting?waitingText():nullptr);}
  uint16_t messagePhrase(uint32_t now) const{return noticeActive(now)?noticePhrase:0;}
  uint32_t messageToken() const{return noticeToken;}
@@ -899,14 +1015,12 @@ public:
   return nullptr;
 #endif
  }
- bool remotePinText(char* out,size_t n) const{
+ uint32_t remotePinCode() const{
 #if PIXEL_USE_BLE
   const uint32_t pin=remotePin.load();
-  if(remoteAvailable&&remoteHandle.load()!=noConnection&&!remoteAuthorized.load()&&pin!=0){
-   snprintf(out,n,"PIN %06lu",(unsigned long)pin);return true;
-  }
+  if(remoteAvailable&&remoteHandle.load()!=noConnection&&!remoteAuthorized.load())return pin;
 #endif
-  (void)out;(void)n;return false;
+  return 0;
  }
  bool assetAvailable() const{
 #if PIXEL_USE_BLE
@@ -959,6 +1073,8 @@ public:
   const bool externalBusy=busy;busy=busy||group.busy();
 #if PIXEL_USE_BLE
   finishMesh(now);finishRemoteAdvertising(now);receiveCollective(now);
+  if(collectiveBusy()&&(active()||noticeActive(now)||group.busy()))preemptSocialForCollective(now);
+  updateGroupScan(now);
   // A due collective wave wins over routine heartbeat, discovery, mesh and
   // autonomous group traffic. The radioFree snapshot is taken AFTER it.
   updateCollective(now);receiveMesh(now,busy||collectiveBusy());
@@ -980,17 +1096,20 @@ public:
    bool match=!memcmp(partner,e.mac,6)&&transaction==e.packet.id;
    if(e.packet.type==Question){
     if(known(e.mac,e.packet.id)||group.busy()||collectiveBusy())continue;
-    if(waiting && !memcmp(partner,e.mac,6) && memcmp(own,e.mac,6)>0){waiting=false;Serial.println("[DIALOG] simultaneous question; yielding");}
+    if(waiting && !memcmp(partner,e.mac,6) && memcmp(own,e.mac,6)>0){waiting=false;notice[0]=noticePeer[0]=0;noticeDuration=0;Serial.println("[DIALOG] simultaneous question; yielding");}
     if(active())continue;
     memcpy(partner,e.mac,6);transaction=e.packet.id;dialog=e.packet.dialog;answerId=0;
-    meshDialogue=received.mesh||(!directPeer(e.mac,now)&&canMesh(e.mac,now));pending=true;questionShown=false;deadline=now+receiveWaitMs;++rx;
+    meshDialogue=received.mesh||(!directPeer(e.mac,now)&&canMesh(e.mac,now));pending=true;questionShown=false;deferredOutgoing=replyAcked=false;deadline=now+receiveWaitMs;++rx;
     Power::flash(0,0,10);Serial.printf("[RADIO] RX question id=%lu\n",(unsigned long)transaction);
    }else if(e.packet.type==Answer&&match&&Catalog::questionFor(e.packet.dialog)==dialog&&((waiting&&!due(now,deadline))||(acking&&answerId==e.packet.dialog))){
-    if(waiting){answerId=e.packet.dialog;waiting=false;acking=true;meshDialogue=meshDialogue||received.mesh;deadline=now+(meshDialogue?18000:6500);retryAt=now;++rx;++completed;memory.dialog(partner,answerId);Power::flash(0,0,10);Serial.printf("[RADIO] RX answer: %s (after %lu ms)\n",Catalog::text(answerId),(unsigned long)(now-noticeAt));deferredAnswer=true;}
+    if(waiting){answerId=e.packet.dialog;waiting=false;acking=true;meshDialogue=meshDialogue||received.mesh;deadline=now+(meshDialogue?18000:6500);retryAt=now;++rx;++completed;memory.dialog(partner,answerId);Power::flash(0,0,10);Serial.printf("[RADIO] RX answer: %s (after %lu ms)\n",Catalog::text(answerId),(unsigned long)(now-noticeAt));deferredAnswer=true;deferredOutgoing=false;}
    }else if(e.packet.type==Ack&&match&&answering&&answerId==e.packet.dialog){
-    answering=false;++rx;++completed;memory.dialog(partner,answerId);recordAgreement();remember(partner,transaction);nextSend=now;schedule(now);Serial.println("[RADIO] Answer acknowledged");
+    answering=false;++rx;++completed;memory.dialog(partner,answerId);replyAcked=true;if(!deferredAnswer)recordAgreement();remember(partner,transaction);nextSend=now;schedule(now);Serial.println("[RADIO] Answer acknowledged");
    }
   }
+  #if PIXEL_USE_BLE
+  receiveAliases(now);
+  #endif
   for(auto &p:peers)if(p.used){
    uint32_t elapsed=p.seen-p.accounted;
    if(elapsed>=1000){memory.duration(p.mac,elapsed/1000);p.accounted+=(elapsed/1000)*1000;}
@@ -1006,9 +1125,21 @@ public:
    for(int n=0;n<16&&xQueueReceive(groupInbox,&ge,0)==pdTRUE;++n){
     const auto& g=ge.frame;
     if(collectiveBusy()){group.ignore(g);continue;}
+    // A partner may be invited to a different autonomous group while this
+    // device was waiting. Ready/Armed and Arm show that it has moved on.
+    // Only cancel a dialogue involving that partner, not unrelated traffic.
+    if(waiting&&int32_t(now-ge.receivedAt)<=1500&&
+       ((MeshWire::equal(g.sender,partner)&&(g.type==GroupSeqWire::Ready||g.type==GroupSeqWire::Armed||g.type==GroupSeqWire::Arm))||
+        (MeshWire::equal(g.target,partner)&&g.type==GroupSeqWire::Arm))){
+     cancelDialogue(now);schedule(now);Serial.println("[DIALOG] partner joined autonomous group; stop waiting");
+    }
     const auto previous=group.state();const auto previousId=group.sessionId();const auto previousCount=group.participants();const auto previousConfirmed=group.confirmed();
-    const bool available=!externalBusy&&!active()&&!collectiveBusy()&&!message(now);
+    const bool waitingOnly=waiting&&!pending&&!answering&&!acking&&!deferredAnswer;
+    const bool available=!externalBusy&&!collectiveBusy()&&((!active()&&!message(now))||waitingOnly);
     group.receive(g,ge.receivedAt,now,available,!group.consider(g,available)||willingGroup(g,mood),ge.viaMesh);
+    if(waitingOnly&&group.state()==Group::State::Following&&(previous!=Group::State::Following||group.sessionId()!=previousId)){
+     cancelDialogue(now);Serial.println("[GROUP] accepted; previous dialogue cancelled");
+    }
     if(group.state()!=previous||group.sessionId()!=previousId||group.participants()!=previousCount||group.confirmed()!=previousConfirmed)
      Serial.printf("[GROUP] state=%u session=%lu q=%u ready/total=%u armed=%u\n",(unsigned)group.state(),(unsigned long)group.sessionId(),(unsigned)group.question(),(unsigned)group.participants(),(unsigned)group.confirmed());
    }
@@ -1024,10 +1155,20 @@ public:
   }
 #endif
   if(pending&&due(now,deadline)){pending=false;remember(partner,transaction);++lost;schedule(now);Serial.println("[DIALOG] question expired before reply");}
-  if(pending&&!busy&&!questionShown&&!message(now)){questionShown=true;uint32_t read=Screen::readingTime(Catalog::text(dialog));replyAt=now+read+replyPauseMs;showDialog(dialog,partner,false,now,read);deadline=replyAt+10000;}
-  if(deferredAnswer&&!noticeActive(now)){deferredAnswer=false;showDialog(answerId,partner,false,now);recordAgreement();}
-  if(pending&&!busy&&questionShown&&due(now,replyAt)){
-   pending=false;answerId=Dialogue::answer(dialog,mood,history,memory.affinity(partner));answering=true;deadline=now+(meshDialogue?24000:9000);retryAt=now;showDialog(answerId,partner,true,now);
+  // Network response and OLED reading are independently timed. The recipient
+  // sends immediately when it can present the question, then shows its answer
+  // only after the question has remained on screen for the full reading time.
+  if(pending&&!busy&&!questionShown&&!message(now)&&!collectiveBusy()){
+   questionShown=true;
+   showDialog(dialog,partner,false,now);
+   pending=false;answerId=Dialogue::answer(dialog,mood,history,memory.affinity(partner));
+   answering=true;deferredAnswer=true;deferredOutgoing=true;replyAcked=false;
+   deadline=now+(meshDialogue?18000:9000);retryAt=now;
+  }
+  if(deferredAnswer&&!noticeActive(now)&&!collectiveBusy()){
+   const bool outgoing=deferredOutgoing;deferredAnswer=deferredOutgoing=false;
+   showDialog(answerId,partner,outgoing,now);
+   if(!outgoing||replyAcked)recordAgreement();
   }
   if((waiting||answering||acking)&&due(now,deadline)){
    if(!acking){++lost;Serial.println("[RADIO] Dialog timeout");}
@@ -1040,13 +1181,13 @@ public:
   }
   if(freeRadio&&(waiting||answering||acking)&&due(now,retryAt)){
    if(!send(waiting?Question:answering?Answer:Ack,waiting?dialog:answerId,partner,transaction))Serial.println("[RADIO] TX failed");
-   ++retries;retryAt=now+3000;
+   ++retries;retryAt=now+(meshDialogue?2400:1800);
   }
   // Never overwrite a dialog advertisement with a heartbeat.
   if(freeRadio&&!waiting&&!answering&&!acking&&due(now,nextSend)){const bool sent=send(Heartbeat);nextSend=now+(sent?random(Power::heartbeatMin,Power::heartbeatMax+1):1000);}
 #if PIXEL_USE_BLE
   updateRemoteAdvertising(now);
-  updateMesh(now);
+  updateMesh(now);updateAliases(now);
   if(groupInbox&&!collectiveBusy()){
    const bool wasGroup=group.busy();const auto confirmed=group.confirmed();
    const bool transportFree=!waiting&&!answering&&!acking&&radioFree(now)&&!meshWantsRadio(now)&&(!baseSent||int32_t(now-lastBaseAt)>=1000);
@@ -1080,7 +1221,7 @@ public:
    unsigned total=0;for(auto &p:peers)if(p.used&&(!preferRemote||!p.direct))total+=memory.weight(p.mac);
    unsigned pick=random(total);for(auto &p:peers)if(p.used&&(!preferRemote||!p.direct)){unsigned w=memory.weight(p.mac);if(pick<w){memcpy(partner,p.mac,6);break;}pick-=w;}
    Serial.printf("[REL] selected %02X%02X%02X affinity=%d path=%s\n",partner[3],partner[4],partner[5],memory.affinity(partner),directPeer(partner,now)?"direct":"mesh");
-   dialog=Profile::coffeeDialogueTest?81:history.pick(Protocol::questionBase,Protocol::questionCount);answerId=0;transaction=++serialId;if(!transaction)transaction=++serialId;meshDialogue=canMesh(partner,now)&&!directPeer(partner,now);waiting=true;deadline=now+questionWait(dialog,meshDialogue);retryAt=now+3000;
+   dialog=Profile::coffeeDialogueTest?81:history.pick(Protocol::questionBase,Protocol::questionCount);answerId=0;transaction=++serialId;if(!transaction)transaction=++serialId;meshDialogue=canMesh(partner,now)&&!directPeer(partner,now);waiting=true;deadline=now+questionWait(dialog,meshDialogue);retryAt=now+(meshDialogue?2400:1800);
    if(!send(Question,dialog,partner,transaction))Serial.println("[RADIO] TX failed");
    showDialog(dialog,partner,true,now);Power::flash(8,0,10);
   }
